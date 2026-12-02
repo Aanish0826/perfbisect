@@ -53,6 +53,42 @@ export interface DockerRunArgsInput {
   workspaceHostPath: string;
   outHostDir?: string;
   limits: ContainerLimits;
+  user?: string;
+}
+
+/**
+ * Resolves the container `--user` flag:
+ * - `run` always executes as unprivileged `65534:65534`.
+ * - `setup` executes as the host `uid:gid` on Linux so setup-created build artifacts
+ *   are host-owned and can be permission-normalized and cleaned up; non-Linux hosts
+ *   keep `65534:65534`.
+ */
+export function resolveDockerUser(
+  step: "setup" | "run",
+  platform: NodeJS.Platform = process.platform,
+  hostIds?: { uid: number; gid: number },
+): string {
+  if (step === "run" || platform !== "linux") {
+    return "65534:65534";
+  }
+  const uid = hostIds?.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined);
+  const gid = hostIds?.gid ?? (typeof process.getgid === "function" ? process.getgid() : undefined);
+  if (uid !== undefined && gid !== undefined) {
+    return `${uid}:${gid}`;
+  }
+  return "65534:65534";
+}
+
+function formatDetailedError(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return typeof error === "string" ? error : "unknown error";
+  }
+  const sysErr = error as NodeJS.ErrnoException;
+  const extras: string[] = [];
+  if (sysErr.code !== undefined) extras.push(`code=${sysErr.code}`);
+  if (sysErr.syscall !== undefined) extras.push(`syscall=${sysErr.syscall}`);
+  if (sysErr.path !== undefined) extras.push(`path=${sysErr.path}`);
+  return extras.length > 0 ? `${error.message} (${extras.join(", ")})` : error.message;
 }
 
 /**
@@ -81,7 +117,7 @@ export function buildDockerRunArgs(input: DockerRunArgsInput): string[] {
     "--cpus",
     String(input.limits.cpus),
     "--user",
-    "65534:65534",
+    input.user ?? resolveDockerUser(input.step),
     "--tmpfs",
     input.step === "run"
       ? "/tmp:rw,noexec,nosuid,nodev,size=64m"
@@ -269,7 +305,13 @@ export class DockerRunner implements Runner {
       await assertNoGitEntry(workspaceDir);
 
       if (ctx.config.setup !== undefined) {
-        await setSetupWritablePermissions(workspaceDir);
+        // On Linux, setup runs as the host uid:gid so owner-writable (0755/0644) suffices;
+        // on non-Linux hosts (Docker Desktop), keep writable modes for uid 65534.
+        if (process.platform === "linux") {
+          await setContainerReadablePermissions(workspaceDir);
+        } else {
+          await setSetupWritablePermissions(workspaceDir);
+        }
 
         const containerName = sanitizeContainerName("setup", ctx.runId);
         const args = buildDockerRunArgs({
@@ -317,12 +359,16 @@ export class DockerRunner implements Runner {
         runId: ctx.runId,
       };
     } catch (error) {
-      await rm(prepRootDir, { recursive: true, force: true });
-      if (error instanceof RunnerSetupError) {
-        throw error;
+      let cleanupNote = "";
+      try {
+        await rm(prepRootDir, { recursive: true, force: true });
+      } catch (rmErr) {
+        cleanupNote = ` (cleanup of "${prepRootDir}" also failed: ${formatDetailedError(rmErr)})`;
       }
-      const msg = error instanceof Error ? error.message : String(error);
-      throw new RunnerSetupError(ctx.commitSha, msg);
+      if (error instanceof RunnerSetupError) {
+        throw new RunnerSetupError(ctx.commitSha, `${error.message}${cleanupNote}`);
+      }
+      throw new RunnerSetupError(ctx.commitSha, `${formatDetailedError(error)}${cleanupNote}`);
     }
   }
 
@@ -384,13 +430,70 @@ export class DockerRunner implements Runner {
       };
     } finally {
       await this.forceRemoveContainer(containerName);
-      await rm(outParentDir, { recursive: true, force: true });
+      await this.cleanupOutputDir(outParentDir, outHostDir, env.config.image);
     }
   }
 
   public async cleanup(env: PreparedEnvironment): Promise<void> {
     if (env.ownsWorkspaceCopy) {
-      await rm(env.prepRootDir ?? env.workspaceHostPath, { recursive: true, force: true });
+      const target = env.prepRootDir ?? env.workspaceHostPath;
+      try {
+        await rm(target, { recursive: true, force: true });
+      } catch (error) {
+        throw new Error(
+          `Failed to clean up workspace directory "${target}": ${formatDetailedError(error)}`,
+        );
+      }
+    }
+  }
+
+  private async cleanupOutputDir(
+    outParentDir: string,
+    outHostDir: string,
+    image: string,
+  ): Promise<void> {
+    try {
+      await rm(outParentDir, { recursive: true, force: true });
+      return;
+    } catch (firstErr) {
+      if (process.platform !== "linux") {
+        throw new Error(
+          `Failed to clean up output directory "${outParentDir}": ${formatDetailedError(firstErr)}`,
+        );
+      }
+    }
+
+    // On Linux, a run container (uid 65534) may have created nested subdirectories in outHostDir
+    // that host rm cannot unlink; clear them using an isolated uid-65534 container then remove.
+    try {
+      await execFileAsync(
+        this.dockerBin,
+        [
+          "run",
+          "--rm",
+          "--network",
+          "none",
+          "--read-only",
+          "--cap-drop",
+          "ALL",
+          "--security-opt",
+          "no-new-privileges",
+          "--user",
+          "65534:65534",
+          "-v",
+          `${outHostDir}:/perfbisect-out:rw`,
+          image,
+          "sh",
+          "-c",
+          "find /perfbisect-out -mindepth 1 -delete",
+        ],
+        { timeout: 15_000 },
+      );
+      await rm(outParentDir, { recursive: true, force: true });
+    } catch (err) {
+      throw new Error(
+        `Failed to clean up output directory "${outParentDir}": ${formatDetailedError(err)}`,
+      );
     }
   }
 

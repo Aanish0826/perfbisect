@@ -9,6 +9,7 @@ export {
   buildDockerRunArgs,
   createPrivateOutputDir,
   hasGitEntry,
+  resolveDockerUser,
   setContainerReadablePermissions,
   type DockerRunArgsInput,
 } from "./docker-runner.js";

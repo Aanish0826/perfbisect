@@ -10,7 +10,11 @@ import {
   PartialExecutionError,
   executeInterleavedComparison,
 } from "../src/pipeline/interleaved-executor.js";
-import { DEFAULT_DOCKER_LIMITS, buildDockerRunArgs } from "../src/runner/docker-runner.js";
+import {
+  DEFAULT_DOCKER_LIMITS,
+  buildDockerRunArgs,
+  resolveDockerUser,
+} from "../src/runner/docker-runner.js";
 import { FakeRunner } from "../src/runner/fake-runner.js";
 import { LocalRunner } from "../src/runner/local-runner.js";
 import { UnsafeLocalRunnerDisabledError } from "../src/runner/types.js";
@@ -236,8 +240,38 @@ describe("DockerRunner security argument builder", () => {
     expect(args).toContain("--read-only");
     expect(joined).toContain("--cap-drop ALL");
     expect(joined).toContain("--security-opt no-new-privileges");
-    expect(joined).toContain("--user 65534:65534");
+    expect(joined).toContain(`--user ${resolveDockerUser("setup")}`);
     expect(joined).not.toContain("docker.sock");
+  });
+
+  it("uses host uid:gid for setup on Linux and always uses 65534:65534 for run", () => {
+    expect(resolveDockerUser("setup", "linux", { uid: 1001, gid: 127 })).toBe("1001:127");
+    expect(resolveDockerUser("run", "linux", { uid: 1001, gid: 127 })).toBe("65534:65534");
+    expect(resolveDockerUser("setup", "win32", { uid: 1001, gid: 127 })).toBe("65534:65534");
+    expect(resolveDockerUser("setup", "darwin", { uid: 1001, gid: 127 })).toBe("65534:65534");
+
+    const linuxSetupArgs = buildDockerRunArgs({
+      step: "setup",
+      containerName: "pb-linux-setup",
+      image: "node:20-bookworm-slim",
+      command: "npm ci",
+      workspaceHostPath: "/tmp/prep",
+      limits: DEFAULT_DOCKER_LIMITS,
+      user: resolveDockerUser("setup", "linux", { uid: 1001, gid: 127 }),
+    });
+    expect(linuxSetupArgs.join(" ")).toContain("--user 1001:127");
+
+    const linuxRunArgs = buildDockerRunArgs({
+      step: "run",
+      containerName: "pb-linux-run",
+      image: "node:20-bookworm-slim",
+      command: "node b.js",
+      workspaceHostPath: "/tmp/prep",
+      outHostDir: "/tmp/out",
+      limits: DEFAULT_DOCKER_LIMITS,
+      user: resolveDockerUser("run", "linux", { uid: 1001, gid: 127 }),
+    });
+    expect(linuxRunArgs.join(" ")).toContain("--user 65534:65534");
   });
 });
 

@@ -202,10 +202,87 @@ describe("Security isolation follow-up", () => {
         const outDirMode = (await stat(out.outDir)).mode & 0o777;
         expect(outParentMode).toBe(0o700);
         expect(outDirMode).toBe(0o777);
+
+        if (typeof process.getuid === "function") {
+          const workspaceUid = (await stat(prepared.workspaceHostPath)).uid;
+          expect(workspaceUid).toBe(process.getuid());
+        }
       }
     } finally {
       await runner.cleanup(prepared);
       await rm(out.parentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs setup with host uid:gid on Linux so setup directory and artifacts remain host-owned", async () => {
+    if (
+      process.platform !== "linux" ||
+      typeof process.getuid !== "function" ||
+      typeof process.getgid !== "function"
+    ) {
+      return;
+    }
+
+    const srcDir = await makeTempDir("pb-setup-own-");
+    await writeFile(path.join(srcDir, "bench.mjs"), "console.log(1);\n", "utf8");
+
+    const fakeDockerDir = await makeTempDir("pb-fake-docker-");
+    const fakeDockerPath = path.join(fakeDockerDir, "docker");
+    // Simulates `docker run` writing a build artifact into the mounted `-v <host>:/workspace:rw`
+    await writeFile(
+      fakeDockerPath,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "-v" && (args[i + 1] || "").endsWith(":/workspace:rw")) {
+    const hostDir = args[i + 1].split(":")[0];
+    fs.mkdirSync(path.join(hostDir, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(hostDir, "dist", "built.txt"), "ok");
+  }
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const capturedCommands: string[][] = [];
+    const runner = new DockerRunner({
+      dockerBin: fakeDockerPath,
+      onCommand: (_bin, args) => {
+        capturedCommands.push([...args]);
+      },
+    });
+
+    const prepared = await runner.prepare({
+      commitSha: "0123456789abcdef0123456789abcdef01234567",
+      worktreePath: srcDir,
+      config: {
+        setup: "node build.js",
+        run: "node bench.mjs",
+        samples: 10,
+        warmup: 0,
+        threshold_pct: 5,
+        alpha: 0.01,
+        image: "node:20-bookworm-slim",
+        fail_on_regression: false,
+      },
+      runId: "linux-setup-uid",
+    });
+
+    try {
+      const uid = process.getuid();
+      const gid = process.getgid();
+      expect(capturedCommands[0]).toContain(`${uid}:${gid}`);
+      expect((await stat(prepared.workspaceHostPath)).uid).toBe(uid);
+      expect((await stat(path.join(prepared.workspaceHostPath, "dist", "built.txt"))).uid).toBe(
+        uid,
+      );
+      expect(
+        (await stat(path.join(prepared.workspaceHostPath, "dist", "built.txt"))).mode & 0o777,
+      ).toBe(0o644);
+    } finally {
+      await runner.cleanup(prepared);
     }
   });
 
