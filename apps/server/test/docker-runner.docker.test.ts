@@ -131,7 +131,20 @@ fs.writeFileSync(process.env.PERFBISECT_OUT, JSON.stringify([{ name: "ro_ok", un
   it("kills the container on timeout and leaves no lingering containers", async () => {
     const wt = await makeTempDir("pb-docker-to-");
     const runId = `to-${Date.now()}`;
-    const runner = new DockerRunner({ defaultTimeoutMs: 1000 });
+    let capturedContainerName = "";
+
+    const runner = new DockerRunner({
+      defaultTimeoutMs: 1000,
+      onCommand: (_bin, args) => {
+        const nameIdx = args.indexOf("--name");
+        if (nameIdx !== -1) {
+          const val = args[nameIdx + 1];
+          if (val !== undefined) {
+            capturedContainerName = val;
+          }
+        }
+      },
+    });
     const env = await runner.prepare({
       commitSha: "1111111111111111111111111111111111111111",
       worktreePath: wt,
@@ -143,15 +156,20 @@ fs.writeFileSync(process.env.PERFBISECT_OUT, JSON.stringify([{ name: "ro_ok", un
       await expect(runner.run(env, { roundIndex: 0, timeoutMs: 1000 })).rejects.toThrowError(
         RunnerTimeoutError,
       );
-      const { stdout } = await execFileAsync("docker", [
-        "ps",
-        "-a",
-        "--filter",
-        `name=perfbisect-r0-${runId}`,
-        "--format",
-        "{{.Names}}",
-      ]);
-      expect(stdout.trim()).toBe("");
+      expect(capturedContainerName).toContain(`perfbisect-r0-${runId}`);
+
+      let removed = false;
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        try {
+          await execFileAsync("docker", ["inspect", capturedContainerName]);
+        } catch {
+          removed = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(removed).toBe(true);
     } finally {
       await runner.cleanup(env);
     }

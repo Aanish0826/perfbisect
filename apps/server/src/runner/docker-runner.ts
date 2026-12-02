@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmod, cp, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -141,6 +141,74 @@ export async function assertNoGitEntry(rootDir: string): Promise<void> {
   }
 }
 
+/**
+ * Sets container-readable permissions without making read-only workspace mounts writable:
+ * directories -> 0755, regular files -> 0644 (or 0755 if any executable bit was set).
+ * Skips symlinks via lstat so host link targets are never modified.
+ */
+export async function setContainerReadablePermissions(rootDir: string): Promise<void> {
+  const rootStat = await lstat(rootDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return;
+  }
+  await chmod(rootDir, 0o755);
+
+  const entries = await readdir(rootDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(rootDir, entry.name);
+    const entryStat = await lstat(fullPath);
+    if (entryStat.isSymbolicLink()) {
+      continue;
+    }
+    if (entryStat.isDirectory()) {
+      await setContainerReadablePermissions(fullPath);
+    } else if (entryStat.isFile()) {
+      const hasExecBit = (entryStat.mode & 0o111) !== 0;
+      await chmod(fullPath, hasExecBit ? 0o755 : 0o644);
+    }
+  }
+}
+
+/**
+ * Sets temporary writable permissions ONLY during the `setup` step so UID 65534
+ * can install dependencies or build artifacts before switching back to read-only modes.
+ */
+async function setSetupWritablePermissions(rootDir: string): Promise<void> {
+  const rootStat = await lstat(rootDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return;
+  }
+  await chmod(rootDir, 0o777);
+
+  const entries = await readdir(rootDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(rootDir, entry.name);
+    const entryStat = await lstat(fullPath);
+    if (entryStat.isSymbolicLink()) {
+      continue;
+    }
+    if (entryStat.isDirectory()) {
+      await setSetupWritablePermissions(fullPath);
+    } else if (entryStat.isFile()) {
+      const hasExecBit = (entryStat.mode & 0o111) !== 0;
+      await chmod(fullPath, hasExecBit ? 0o777 : 0o666);
+    }
+  }
+}
+
+/**
+ * Creates a private (0700) parent temp directory containing a writable (0777) `out`
+ * directory for container `$PERFBISECT_OUT` writes under `--user 65534:65534`.
+ */
+export async function createPrivateOutputDir(): Promise<{ parentDir: string; outDir: string }> {
+  const parentDir = await mkdtemp(path.join(os.tmpdir(), "perfbisect-out-"));
+  await chmod(parentDir, 0o700);
+  const outDir = path.join(parentDir, "out");
+  await mkdir(outDir);
+  await chmod(outDir, 0o777);
+  return { parentDir, outDir };
+}
+
 interface SpawnCommandResult {
   exitCode: number | null;
   stdout: string;
@@ -178,30 +246,20 @@ export class DockerRunner implements Runner {
       containerLimits: this.limits,
     });
 
-    const containsGit = await hasGitEntry(ctx.worktreePath);
-    if (ctx.config.setup === undefined && !containsGit) {
-      await assertNoGitEntry(ctx.worktreePath);
-      return {
-        commitSha: ctx.commitSha,
-        worktreePath: ctx.worktreePath,
-        workspaceHostPath: ctx.worktreePath,
-        ownsWorkspaceCopy: false,
-        config: ctx.config,
-        fingerprint,
-        runId: ctx.runId,
-      };
-    }
+    const prepRootDir = await mkdtemp(path.join(os.tmpdir(), "perfbisect-prep-"));
+    await chmod(prepRootDir, 0o700);
+    const workspaceDir = path.join(prepRootDir, "workspace");
 
-    const prepDir = await mkdtemp(path.join(os.tmpdir(), "perfbisect-prep-"));
     try {
-      await cp(ctx.worktreePath, prepDir, {
+      await mkdir(workspaceDir, { mode: 0o755 });
+      await cp(ctx.worktreePath, workspaceDir, {
         recursive: true,
         filter: (src) => path.basename(src) !== ".git",
       });
-      await assertNoGitEntry(prepDir);
+      await assertNoGitEntry(workspaceDir);
 
       if (ctx.config.setup !== undefined) {
-        await chmod(prepDir, 0o777);
+        await setSetupWritablePermissions(workspaceDir);
 
         const containerName = sanitizeContainerName("setup", ctx.runId);
         const args = buildDockerRunArgs({
@@ -209,7 +267,7 @@ export class DockerRunner implements Runner {
           containerName,
           image: ctx.config.image,
           command: ctx.config.setup,
-          workspaceHostPath: prepDir,
+          workspaceHostPath: workspaceDir,
           limits: this.limits,
         });
 
@@ -229,23 +287,27 @@ export class DockerRunner implements Runner {
         }
 
         // Remove any .git created during setup and verify clean tree.
-        if (await hasGitEntry(prepDir)) {
-          await rm(path.join(prepDir, ".git"), { recursive: true, force: true });
-          await assertNoGitEntry(prepDir);
+        if (await hasGitEntry(workspaceDir)) {
+          await rm(path.join(workspaceDir, ".git"), { recursive: true, force: true });
+          await assertNoGitEntry(workspaceDir);
         }
       }
+
+      // Ensure container UID 65534 can traverse and read /workspace:ro without making it writable.
+      await setContainerReadablePermissions(workspaceDir);
 
       return {
         commitSha: ctx.commitSha,
         worktreePath: ctx.worktreePath,
-        workspaceHostPath: prepDir,
+        workspaceHostPath: workspaceDir,
+        prepRootDir,
         ownsWorkspaceCopy: true,
         config: ctx.config,
         fingerprint,
         runId: ctx.runId,
       };
     } catch (error) {
-      await rm(prepDir, { recursive: true, force: true });
+      await rm(prepRootDir, { recursive: true, force: true });
       if (error instanceof RunnerSetupError) {
         throw error;
       }
@@ -258,11 +320,10 @@ export class DockerRunner implements Runner {
     await assertNoGitEntry(env.workspaceHostPath);
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     const maxOutputBytes = options.maxOutputBytes ?? this.defaultMaxOutputBytes;
-    const outHostDir = await mkdtemp(path.join(os.tmpdir(), "perfbisect-out-"));
+    const { parentDir: outParentDir, outDir: outHostDir } = await createPrivateOutputDir();
     const containerName = sanitizeContainerName(`r${options.roundIndex}`, env.runId);
 
     try {
-      await chmod(outHostDir, 0o777);
       const args = buildDockerRunArgs({
         step: "run",
         containerName,
@@ -313,23 +374,63 @@ export class DockerRunner implements Runner {
       };
     } finally {
       await this.forceRemoveContainer(containerName);
-      await rm(outHostDir, { recursive: true, force: true });
+      await rm(outParentDir, { recursive: true, force: true });
     }
   }
 
   public async cleanup(env: PreparedEnvironment): Promise<void> {
     if (env.ownsWorkspaceCopy) {
-      await rm(env.workspaceHostPath, { recursive: true, force: true });
+      await rm(env.prepRootDir ?? env.workspaceHostPath, { recursive: true, force: true });
     }
   }
 
   private async forceRemoveContainer(containerName: string): Promise<void> {
+    const toErrorMessage = (err: unknown): string => {
+      if (err instanceof Error) return err.message;
+      if (typeof err === "string") return err;
+      return "unknown docker error";
+    };
+
+    let rmError: unknown = null;
     try {
       await execFileAsync(this.dockerBin, ["rm", "-f", containerName], {
         timeout: 10_000,
       });
-    } catch {
-      // Container already exited and was auto-removed by --rm.
+    } catch (error) {
+      rmError = error;
+    }
+
+    if (rmError !== null) {
+      const msg = toErrorMessage(rmError).toLowerCase();
+      if (msg.includes("no such container")) {
+        return;
+      }
+    }
+
+    // Verify removal completed (handles async --rm or "removal already in progress" states).
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      try {
+        await execFileAsync(this.dockerBin, ["inspect", containerName], {
+          timeout: 5_000,
+        });
+      } catch {
+        // docker inspect exits non-zero once container is completely removed.
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+
+    // One final forced removal attempt if container somehow survived.
+    try {
+      await execFileAsync(this.dockerBin, ["rm", "-f", containerName], {
+        timeout: 10_000,
+      });
+    } catch (error) {
+      const msg = toErrorMessage(error).toLowerCase();
+      if (!msg.includes("no such container")) {
+        throw error instanceof Error ? error : new Error(toErrorMessage(error));
+      }
     }
   }
 
@@ -353,8 +454,7 @@ export class DockerRunner implements Runner {
       const stderrChunks: Buffer[] = [];
       let totalBytes = 0;
       let settled = false;
-      let timedOut = false;
-      let outputExceeded = false;
+      let terminating = false;
 
       const finishReject = (err: Error): void => {
         if (settled) return;
@@ -363,29 +463,36 @@ export class DockerRunner implements Runner {
         reject(err);
       };
 
-      const terminateContainer = (): void => {
-        void this.forceRemoveContainer(containerName);
+      const terminateAndReject = (err: Error): void => {
+        if (settled || terminating) return;
+        terminating = true;
+        clearTimeout(timer);
         child.kill("SIGKILL");
+        void (async () => {
+          try {
+            await this.forceRemoveContainer(containerName);
+          } catch {
+            // Preserve the primary timeout/output/execution error even if cleanup fails.
+          } finally {
+            finishReject(err);
+          }
+        })();
       };
 
       const timer = setTimeout(() => {
-        timedOut = true;
-        terminateContainer();
-        finishReject(new RunnerTimeoutError(timeoutMs, step));
+        terminateAndReject(new RunnerTimeoutError(timeoutMs, step));
       }, timeoutMs);
 
       const handleChunk = (target: Buffer[], chunk: Buffer): void => {
-        if (settled || outputExceeded) return;
+        if (settled || terminating) return;
         const remaining = maxOutputBytes - totalBytes;
         if (chunk.byteLength > remaining) {
           if (remaining > 0) {
             target.push(chunk.subarray(0, remaining));
           }
           totalBytes = maxOutputBytes;
-          outputExceeded = true;
-          terminateContainer();
           const captured = Buffer.concat([...stdoutChunks, ...stderrChunks]).toString("utf8");
-          finishReject(new RunnerOutputLimitError(maxOutputBytes, captured));
+          terminateAndReject(new RunnerOutputLimitError(maxOutputBytes, captured));
           return;
         }
         target.push(chunk);
@@ -400,13 +507,12 @@ export class DockerRunner implements Runner {
       });
 
       child.on("error", (err) => {
-        terminateContainer();
-        finishReject(err);
+        terminateAndReject(err);
       });
 
       child.on("close", (code) => {
         clearTimeout(timer);
-        if (settled || timedOut || outputExceeded) {
+        if (settled || terminating) {
           return;
         }
         settled = true;

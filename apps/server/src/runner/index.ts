@@ -6,7 +6,9 @@ export {
   DockerRunner,
   assertNoGitEntry,
   buildDockerRunArgs,
+  createPrivateOutputDir,
   hasGitEntry,
+  setContainerReadablePermissions,
   type DockerRunArgsInput,
 } from "./docker-runner.js";
 export { collectEnvironmentFingerprint } from "./fingerprint.js";

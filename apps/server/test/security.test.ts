@@ -1,5 +1,15 @@
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
@@ -12,6 +22,7 @@ import {
   DockerRunner,
   assertNoGitEntry,
   buildDockerRunArgs,
+  createPrivateOutputDir,
   hasGitEntry,
 } from "../src/runner/docker-runner.js";
 
@@ -122,6 +133,65 @@ describe("Security isolation follow-up", () => {
     }
 
     await expect(access(prepared.workspaceHostPath)).rejects.toThrow();
+    if (prepared.prepRootDir !== undefined) {
+      await expect(access(prepared.prepRootDir)).rejects.toThrow();
+    }
+  });
+
+  it("prepares container-readable workspace permissions inside a private 0700 parent and creates a 0777 output dir inside a 0700 parent", async () => {
+    const srcDir = await makeTempDir("pb-perm-src-");
+    await chmod(srcDir, 0o700);
+    await mkdir(path.join(srcDir, "sub"), { mode: 0o700 });
+    await writeFile(path.join(srcDir, "bench.mjs"), "console.log(1);\n", { mode: 0o600 });
+    await writeFile(path.join(srcDir, "sub", "tool.sh"), "#!/bin/sh\necho ok\n", { mode: 0o700 });
+
+    const runner = new DockerRunner();
+    const prepared = await runner.prepare({
+      commitSha: "0123456789abcdef0123456789abcdef01234567",
+      worktreePath: srcDir,
+      config: {
+        run: "node bench.mjs",
+        samples: 10,
+        warmup: 0,
+        threshold_pct: 5,
+        alpha: 0.01,
+        image: "node:20-bookworm-slim",
+        fail_on_regression: false,
+      },
+      runId: "perm-check",
+    });
+
+    const out = await createPrivateOutputDir();
+
+    try {
+      expect(prepared.prepRootDir).toBeDefined();
+      expect(path.dirname(prepared.workspaceHostPath)).toBe(prepared.prepRootDir);
+      expect(path.dirname(out.outDir)).toBe(out.parentDir);
+
+      if (process.platform !== "win32") {
+        const prepRootMode = (await stat(prepared.prepRootDir ?? "")).mode & 0o777;
+        const workspaceMode = (await stat(prepared.workspaceHostPath)).mode & 0o777;
+        const subDirMode = (await stat(path.join(prepared.workspaceHostPath, "sub"))).mode & 0o777;
+        const fileMode =
+          (await stat(path.join(prepared.workspaceHostPath, "bench.mjs"))).mode & 0o777;
+        const execFileMode =
+          (await stat(path.join(prepared.workspaceHostPath, "sub", "tool.sh"))).mode & 0o777;
+
+        expect(prepRootMode).toBe(0o700);
+        expect(workspaceMode).toBe(0o755);
+        expect(subDirMode).toBe(0o755);
+        expect(fileMode).toBe(0o644);
+        expect(execFileMode).toBe(0o755);
+
+        const outParentMode = (await stat(out.parentDir)).mode & 0o777;
+        const outDirMode = (await stat(out.outDir)).mode & 0o777;
+        expect(outParentMode).toBe(0o700);
+        expect(outDirMode).toBe(0o777);
+      }
+    } finally {
+      await runner.cleanup(prepared);
+      await rm(out.parentDir, { recursive: true, force: true });
+    }
   });
 
   it("never passes host tokens/secrets into container env or leaks GitHub tokens in logs, args, or temp files", async () => {

@@ -16,6 +16,7 @@ export interface PreparedEnvironment {
   commitSha: string;
   worktreePath: string;
   workspaceHostPath: string;
+  prepRootDir?: string;
   ownsWorkspaceCopy: boolean;
   config: PerfBisectConfig;
   fingerprint: EnvironmentFingerprint;
