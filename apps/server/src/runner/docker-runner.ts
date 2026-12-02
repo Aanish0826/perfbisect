@@ -35,6 +35,16 @@ export const DEFAULT_RUNNER_TIMEOUT_MS = 60_000;
 export const DEFAULT_SETUP_TIMEOUT_MS = 300_000;
 export const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576;
 
+export class ContainerCleanupError extends Error {
+  public readonly containerName: string;
+
+  public constructor(containerName: string, diagnostics: string) {
+    super(`Container "${containerName}" still exists after forced removal:\n${diagnostics}`);
+    this.name = "ContainerCleanupError";
+    this.containerName = containerName;
+  }
+}
+
 export interface DockerRunArgsInput {
   step: "setup" | "run";
   containerName: string;
@@ -384,6 +394,33 @@ export class DockerRunner implements Runner {
     }
   }
 
+  private async collectContainerDiagnostics(containerName: string): Promise<string> {
+    const parts: string[] = [];
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        this.dockerBin,
+        ["ps", "-a", "--no-trunc", "--filter", `name=${containerName}`],
+        { timeout: 5_000 },
+      );
+      parts.push(`docker ps -a:\n${stdout || stderr || "(empty)"}`);
+    } catch (err) {
+      parts.push(`docker ps -a error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        this.dockerBin,
+        ["inspect", "--format", "{{.State.Status}} {{.State.Error}}", containerName],
+        { timeout: 5_000 },
+      );
+      parts.push(`docker inspect:\n${stdout || stderr || "(empty)"}`);
+    } catch (err) {
+      parts.push(`docker inspect error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    return parts.join("\n");
+  }
+
   private async forceRemoveContainer(containerName: string): Promise<void> {
     const toErrorMessage = (err: unknown): string => {
       if (err instanceof Error) return err.message;
@@ -421,17 +458,28 @@ export class DockerRunner implements Runner {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
 
-    // One final forced removal attempt if container somehow survived.
+    // One final forced removal attempt and confirm via inspect.
     try {
       await execFileAsync(this.dockerBin, ["rm", "-f", containerName], {
         timeout: 10_000,
       });
     } catch (error) {
       const msg = toErrorMessage(error).toLowerCase();
-      if (!msg.includes("no such container")) {
-        throw error instanceof Error ? error : new Error(toErrorMessage(error));
+      if (msg.includes("no such container")) {
+        return;
       }
     }
+
+    try {
+      await execFileAsync(this.dockerBin, ["inspect", containerName], {
+        timeout: 5_000,
+      });
+    } catch {
+      return;
+    }
+
+    const diagnostics = await this.collectContainerDiagnostics(containerName);
+    throw new ContainerCleanupError(containerName, diagnostics);
   }
 
   private async execContainer(
@@ -469,13 +517,17 @@ export class DockerRunner implements Runner {
         clearTimeout(timer);
         child.kill("SIGKILL");
         void (async () => {
+          let cleanupError: unknown = null;
           try {
             await this.forceRemoveContainer(containerName);
-          } catch {
-            // Preserve the primary timeout/output/execution error even if cleanup fails.
-          } finally {
-            finishReject(err);
+          } catch (rmErr) {
+            cleanupError = rmErr;
           }
+          if (cleanupError instanceof ContainerCleanupError) {
+            finishReject(cleanupError);
+            return;
+          }
+          finishReject(err);
         })();
       };
 

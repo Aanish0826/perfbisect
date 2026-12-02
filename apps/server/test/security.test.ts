@@ -138,7 +138,7 @@ describe("Security isolation follow-up", () => {
     }
   });
 
-  it("prepares container-readable workspace permissions inside a private 0700 parent and creates a 0777 output dir inside a 0700 parent", async () => {
+  it("always mounts an exported copy (never the caller's directory) with container-readable modes inside a 0700 parent and creates a 0777 output dir inside a 0700 parent", async () => {
     const srcDir = await makeTempDir("pb-perm-src-");
     await chmod(srcDir, 0o700);
     await mkdir(path.join(srcDir, "sub"), { mode: 0o700 });
@@ -164,9 +164,24 @@ describe("Security isolation follow-up", () => {
     const out = await createPrivateOutputDir();
 
     try {
+      // Never mount the caller's directory directly, even when there is no .git and no setup step.
+      expect(prepared.ownsWorkspaceCopy).toBe(true);
+      expect(prepared.workspaceHostPath).not.toBe(srcDir);
       expect(prepared.prepRootDir).toBeDefined();
       expect(path.dirname(prepared.workspaceHostPath)).toBe(prepared.prepRootDir);
       expect(path.dirname(out.outDir)).toBe(out.parentDir);
+
+      const dockerArgs = buildDockerRunArgs({
+        step: "run",
+        containerName: "pb-perm-run",
+        image: prepared.config.image,
+        command: prepared.config.run,
+        workspaceHostPath: prepared.workspaceHostPath,
+        outHostDir: out.outDir,
+        limits: DEFAULT_DOCKER_LIMITS,
+      });
+      expect(dockerArgs).toContain(`${prepared.workspaceHostPath}:/workspace:ro`);
+      expect(dockerArgs).not.toContain(`${srcDir}:/workspace:ro`);
 
       if (process.platform !== "win32") {
         const prepRootMode = (await stat(prepared.prepRootDir ?? "")).mode & 0o777;
