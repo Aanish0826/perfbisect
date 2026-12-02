@@ -10,6 +10,7 @@ export default tseslint.config(
       "**/node_modules/**",
       "eslint.config.mjs",
       "vitest.config.ts",
+      "vitest.docker.config.ts",
     ],
   },
   eslint.configs.recommended,

@@ -1,0 +1,17 @@
+{
+  "name": "@perfbisect/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@perfbisect/shared": "*",
+    "@perfbisect/stats": "*",
+    "pino": "^9.6.0"
+  }
+}

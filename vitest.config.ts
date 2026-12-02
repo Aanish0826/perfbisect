@@ -2,12 +2,17 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
-    include: ["packages/*/test/**/*.test.ts"],
+    include: ["packages/*/test/**/*.test.ts", "apps/*/test/**/*.test.ts"],
+    exclude: ["**/*.docker.test.ts", "**/node_modules/**", "**/dist/**"],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov"],
-      include: ["packages/*/src/**/*.ts"],
-      exclude: ["packages/*/src/simulate.ts", "packages/*/src/index.ts"],
+      include: ["packages/*/src/**/*.ts", "apps/*/src/**/*.ts"],
+      exclude: [
+        "packages/*/src/simulate.ts",
+        "**/src/index.ts",
+        "apps/*/src/runner/docker-runner.ts",
+      ],
     },
   },
 });
