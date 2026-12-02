@@ -143,7 +143,8 @@ export class GitService {
 
   public constructor(options: GitServiceOptions = {}) {
     this.gitBin = options.gitBin ?? "git";
-    this.worktreeRoot = options.worktreeRoot;
+    this.worktreeRoot =
+      options.worktreeRoot !== undefined ? path.resolve(options.worktreeRoot) : undefined;
     this.logger = options.logger;
     this.commandTimeoutMs = options.commandTimeoutMs ?? 120_000;
     this.onCommand = options.onCommand;
@@ -210,6 +211,40 @@ export class GitService {
     return validateCommitSha(stdout.trim(), "resolvedSha");
   }
 
+  /** Reads author, email, date, and subject for a validated commit SHA. */
+  public async getCommitMetadata(
+    repoDir: string,
+    commitSha: string,
+  ): Promise<{
+    sha: string;
+    authorName?: string;
+    authorEmail?: string;
+    committedAt?: Date;
+    message?: string;
+  }> {
+    const sha = validateCommitSha(commitSha);
+    const stdout = await this.execGit([
+      "-C",
+      repoDir,
+      "show",
+      "-s",
+      "--format=%an%n%ae%n%aI%n%s",
+      sha,
+    ]);
+    const [authorName, authorEmail, isoDate, ...subjectLines] = stdout.split(/\r?\n/);
+    const message = subjectLines.join("\n").trim();
+    const parsedDate = isoDate ? new Date(isoDate.trim()) : undefined;
+    return {
+      sha,
+      ...(authorName !== undefined && authorName.length > 0 ? { authorName } : {}),
+      ...(authorEmail !== undefined && authorEmail.length > 0 ? { authorEmail } : {}),
+      ...(parsedDate !== undefined && !Number.isNaN(parsedDate.getTime())
+        ? { committedAt: parsedDate }
+        : {}),
+      ...(message.length > 0 ? { message } : {}),
+    };
+  }
+
   /**
    * Reads a file strictly at a specific commit SHA (used to read `perfbisect.yml`
    * from the BASE commit, never the untrusted PR head).
@@ -252,12 +287,15 @@ export class GitService {
   /** Creates a detached worktree for a validated commit SHA with a cleanup handle. */
   public async createWorktree(repoDir: string, commitSha: string): Promise<WorktreeHandle> {
     const sha = validateCommitSha(commitSha);
-    const parentRoot = this.worktreeRoot ?? os.tmpdir();
+    const resolvedRepoDir = path.resolve(repoDir);
+    // Always resolve to an absolute path: `git -C <repoDir> worktree add <path>`
+    // resolves relative paths relative to <repoDir> rather than process.cwd().
+    const parentRoot = path.resolve(this.worktreeRoot ?? os.tmpdir());
     await mkdir(parentRoot, { recursive: true });
-    const targetDir = await mkdtemp(path.join(parentRoot, "perfbisect-wt-"));
+    const targetDir = path.resolve(await mkdtemp(path.join(parentRoot, "perfbisect-wt-")));
 
     try {
-      await this.execGit(["-C", repoDir, "worktree", "add", "--detach", targetDir, sha]);
+      await this.execGit(["-C", resolvedRepoDir, "worktree", "add", "--detach", targetDir, sha]);
     } catch (error) {
       await rm(targetDir, { recursive: true, force: true });
       throw error;
@@ -271,13 +309,13 @@ export class GitService {
         if (cleaned) return;
         cleaned = true;
         try {
-          await this.execGit(["-C", repoDir, "worktree", "remove", "--force", targetDir]);
+          await this.execGit(["-C", resolvedRepoDir, "worktree", "remove", "--force", targetDir]);
         } catch {
           // Directory may already be gone; ensure filesystem cleanup and prune below.
         }
         await rm(targetDir, { recursive: true, force: true });
         try {
-          await this.execGit(["-C", repoDir, "worktree", "prune"]);
+          await this.execGit(["-C", resolvedRepoDir, "worktree", "prune"]);
         } catch {
           // Best-effort prune.
         }

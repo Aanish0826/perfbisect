@@ -274,6 +274,16 @@ export class DockerRunner implements Runner {
   private readonly defaultTimeoutMs: number;
   private readonly setupTimeoutMs: number;
   private readonly defaultMaxOutputBytes: number;
+  private readonly debugOverride: boolean | undefined;
+  private readonly debugLog:
+    | ((entry: {
+        step: "setup" | "run";
+        dockerBin: string;
+        args: readonly string[];
+        workspaceHostPath: string;
+        workspaceEntries: readonly string[];
+      }) => void)
+    | undefined;
   private readonly onCommand: ((bin: string, args: readonly string[]) => void) | undefined;
 
   public constructor(options: DockerRunnerOptions = {}) {
@@ -282,6 +292,8 @@ export class DockerRunner implements Runner {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_RUNNER_TIMEOUT_MS;
     this.setupTimeoutMs = options.setupTimeoutMs ?? DEFAULT_SETUP_TIMEOUT_MS;
     this.defaultMaxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    this.debugOverride = options.debug;
+    this.debugLog = options.debugLog;
     this.onCommand = options.onCommand;
   }
 
@@ -322,6 +334,8 @@ export class DockerRunner implements Runner {
           workspaceHostPath: workspaceDir,
           limits: this.limits,
         });
+
+        await this.logContainerLaunchIfDebug("setup", args, workspaceDir);
 
         const res = await this.execContainer(
           args,
@@ -390,6 +404,8 @@ export class DockerRunner implements Runner {
         limits: this.limits,
       });
 
+      await this.logContainerLaunchIfDebug("run", args, env.workspaceHostPath);
+
       const execRes = await this.execContainer(
         args,
         containerName,
@@ -444,6 +460,38 @@ export class DockerRunner implements Runner {
           `Failed to clean up workspace directory "${target}": ${formatDetailedError(error)}`,
         );
       }
+    }
+  }
+
+  private async logContainerLaunchIfDebug(
+    step: "setup" | "run",
+    args: readonly string[],
+    workspaceHostPath: string,
+  ): Promise<void> {
+    const enabled = this.debugOverride ?? process.env["PERFBISECT_DEBUG"] === "1";
+    if (!enabled) {
+      return;
+    }
+
+    let workspaceEntries: string[];
+    try {
+      workspaceEntries = (await readdir(workspaceHostPath)).sort();
+    } catch (err) {
+      workspaceEntries = [`<readdir failed: ${formatDetailedError(err)}>`];
+    }
+
+    const entry = {
+      step,
+      dockerBin: this.dockerBin,
+      args,
+      workspaceHostPath,
+      workspaceEntries,
+    };
+
+    if (this.debugLog !== undefined) {
+      this.debugLog(entry);
+    } else {
+      console.debug(`[perfbisect:debug] docker ${step} launch`, JSON.stringify(entry));
     }
   }
 

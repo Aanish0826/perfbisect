@@ -16,9 +16,12 @@
     "format": "prettier --write .",
     "typecheck": "npm run --workspaces --if-present typecheck",
     "test": "vitest run",
+    "test:db": "vitest run --config vitest.db.config.ts",
     "test:docker": "vitest run --config vitest.docker.config.ts",
     "test:coverage": "vitest run --coverage",
     "build": "npm run --workspaces --if-present build",
+    "cli": "tsx apps/server/src/cli.ts",
+    "demo:repo": "node scripts/make-demo-repo.mjs",
     "simulate": "tsx packages/stats/src/simulate.ts"
   },
   "devDependencies": {

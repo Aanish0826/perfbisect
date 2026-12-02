@@ -10,13 +10,26 @@ export default tseslint.config(
       "**/node_modules/**",
       "eslint.config.mjs",
       "vitest.config.ts",
+      "vitest.db.config.ts",
       "vitest.docker.config.ts",
     ],
   },
   eslint.configs.recommended,
-  ...tseslint.configs.strictTypeChecked,
-  eslintConfigPrettier,
   {
+    files: ["**/*.mjs"],
+    languageOptions: {
+      globals: {
+        console: "readonly",
+        process: "readonly",
+      },
+    },
+  },
+  ...tseslint.configs.strictTypeChecked.map((cfg) => ({
+    ...cfg,
+    files: ["**/*.ts", "**/*.tsx"],
+  })),
+  {
+    files: ["**/*.ts", "**/*.tsx"],
     languageOptions: {
       parserOptions: {
         projectService: true,
@@ -34,4 +47,5 @@ export default tseslint.config(
       ],
     },
   },
+  eslintConfigPrettier,
 );

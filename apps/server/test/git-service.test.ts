@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -210,5 +210,32 @@ describe("GitService", () => {
     expect(caughtErr).toBeInstanceOf(GitCommandError);
     expect((caughtErr as Error).message).not.toContain(secretToken);
     expect(JSON.stringify(logEntries)).not.toContain(secretToken);
+  });
+
+  it("checks out files into the resolved worktree path even when worktreeRoot is relative and repoDir has spaces", async () => {
+    const repo = await makeTempDir("pb repo with spaces-");
+    const sha = await initRepoWithCommit(
+      repo,
+      { "perfbisect.yml": "run: node bench.mjs\n", "bench.mjs": "console.log(1);\n" },
+      "init",
+    );
+
+    const relWtParent = await mkdtemp(path.join(process.cwd(), ".tmp-wt-rel-"));
+    tempDirs.push(relWtParent);
+    const relativeWorktreeRoot = `.${path.sep}${path.basename(relWtParent)}`;
+
+    const service = new GitService({ worktreeRoot: relativeWorktreeRoot });
+    const wt = await service.createWorktree(repo, sha);
+    try {
+      expect(path.isAbsolute(wt.path)).toBe(true);
+      const files = await readdir(wt.path);
+      expect(files).toContain("bench.mjs");
+      expect(files).toContain("perfbisect.yml");
+    } finally {
+      await wt.cleanup();
+    }
+
+    const worktreeList = await git(repo, "worktree", "list", "--porcelain");
+    expect(worktreeList.match(/^worktree /gm)).toHaveLength(1);
   });
 });

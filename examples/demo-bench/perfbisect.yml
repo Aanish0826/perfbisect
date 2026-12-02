@@ -1,0 +1,7 @@
+run: node bench.mjs
+samples: 20
+warmup: 3
+threshold_pct: 5
+alpha: 0.01
+image: node:20-bookworm-slim
+fail_on_regression: false

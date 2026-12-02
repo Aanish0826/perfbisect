@@ -50,6 +50,14 @@ export interface DockerRunnerOptions {
   defaultTimeoutMs?: number;
   maxOutputBytes?: number;
   setupTimeoutMs?: number;
+  debug?: boolean;
+  debugLog?: (entry: {
+    step: "setup" | "run";
+    dockerBin: string;
+    args: readonly string[];
+    workspaceHostPath: string;
+    workspaceEntries: readonly string[];
+  }) => void;
   onCommand?: (bin: string, args: readonly string[]) => void;
 }
 

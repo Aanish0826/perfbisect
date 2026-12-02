@@ -1,0 +1,301 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createDbConnection, type DbConnection } from "../src/db/client.js";
+import { runMigrations } from "../src/db/migrate.js";
+import { GitService } from "../src/git/git-service.js";
+import { PgJobQueue } from "../src/queue/pg-queue.js";
+import { JobWorker } from "../src/queue/worker.js";
+import { FakeRunner } from "../src/runner/fake-runner.js";
+
+const execFileAsync = promisify(execFile);
+const tempDirs: string[] = [];
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, { cwd });
+  return stdout.trim();
+}
+
+describe("Postgres database & job queue integration tests (requires DATABASE_URL)", () => {
+  let conn: DbConnection;
+  let queue: PgJobQueue;
+
+  beforeAll(async () => {
+    const databaseUrl = process.env["DATABASE_URL"];
+    if (!databaseUrl) {
+      throw new Error(
+        "DATABASE_URL is required to run db-queue.db.test.ts (start Postgres with deploy/docker-compose.yml)",
+      );
+    }
+    conn = createDbConnection(databaseUrl, 20);
+    await runMigrations(conn.pool);
+    queue = new PgJobQueue(conn.pool);
+  });
+
+  beforeEach(async () => {
+    await conn.pool.query(
+      "TRUNCATE TABLE comparisons, benchmark_samples, benchmark_runs, environment_fingerprints, commits, pull_requests, jobs, repositories RESTART IDENTITY CASCADE",
+    );
+  });
+
+  afterAll(async () => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir !== undefined) {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+    await conn.close();
+  });
+
+  it("applies migrations idempotently when run multiple times", async () => {
+    const secondRun = await runMigrations(conn.pool);
+    expect(secondRun.applied).toEqual([]);
+    expect(secondRun.skipped).toContain("001_initial.sql");
+  });
+
+  it("enqueues jobs idempotently per (repo, base_sha, head_sha, benchmark)", async () => {
+    const first = await queue.enqueue({
+      repoFullName: "acme/app",
+      baseSha: "1111111",
+      headSha: "2222222",
+      payload: {
+        repoPath: "/tmp/repo",
+        repoFullName: "acme/app",
+        baseSha: "1111111",
+        headSha: "2222222",
+      },
+    });
+    const duplicate = await queue.enqueue({
+      repoFullName: "acme/app",
+      baseSha: "1111111",
+      headSha: "2222222",
+      payload: {
+        repoPath: "/tmp/repo",
+        repoFullName: "acme/app",
+        baseSha: "1111111",
+        headSha: "2222222",
+      },
+    });
+    const distinctBench = await queue.enqueue({
+      repoFullName: "acme/app",
+      baseSha: "1111111",
+      headSha: "2222222",
+      benchmarkScope: "parse_json",
+      payload: {
+        repoPath: "/tmp/repo",
+        repoFullName: "acme/app",
+        baseSha: "1111111",
+        headSha: "2222222",
+      },
+    });
+
+    expect(first.created).toBe(true);
+    expect(duplicate.created).toBe(false);
+    expect(duplicate.job.id).toBe(first.job.id);
+    expect(distinctBench.created).toBe(true);
+    expect(distinctBench.job.id).not.toBe(first.job.id);
+
+    const countRes = await conn.pool.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM jobs",
+    );
+    expect(countRes.rows[0]?.count).toBe("2");
+  });
+
+  it("never lets 10 concurrent workers claim the same job across 100 queued jobs", async () => {
+    for (let i = 0; i < 100; i++) {
+      await queue.enqueue({
+        repoFullName: "acme/loadtest",
+        baseSha: `base${String(i).padStart(4, "0")}`,
+        headSha: `head${String(i).padStart(4, "0")}`,
+        payload: {
+          repoPath: "/tmp/repo",
+          repoFullName: "acme/loadtest",
+          baseSha: `base${String(i).padStart(4, "0")}`,
+          headSha: `head${String(i).padStart(4, "0")}`,
+        },
+      });
+    }
+
+    const claimedPairs: Array<{ jobId: string; workerId: string }> = [];
+
+    const workers = Array.from({ length: 10 }, (_, idx) => {
+      const workerId = `worker-${idx}`;
+      return (async () => {
+        for (;;) {
+          const job = await queue.claimNext(workerId, { leaseDurationMs: 30_000 });
+          if (job === null) {
+            break;
+          }
+          claimedPairs.push({ jobId: job.id, workerId });
+          await queue.complete(job.id, workerId);
+        }
+      })();
+    });
+
+    await Promise.all(workers);
+
+    expect(claimedPairs).toHaveLength(100);
+    const uniqueIds = new Set(claimedPairs.map((c) => c.jobId));
+    expect(uniqueIds.size).toBe(100);
+
+    const completedRes = await conn.pool.query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM jobs WHERE status = 'completed'",
+    );
+    expect(completedRes.rows[0]?.count).toBe("100");
+  });
+
+  it("recovers expired leases after a simulated worker crash", async () => {
+    const { job } = await queue.enqueue({
+      repoFullName: "acme/crash",
+      baseSha: "aaaaaaa",
+      headSha: "bbbbbbb",
+      maxAttempts: 3,
+      payload: {
+        repoPath: "/tmp/repo",
+        repoFullName: "acme/crash",
+        baseSha: "aaaaaaa",
+        headSha: "bbbbbbb",
+      },
+    });
+
+    const claimed1 = await queue.claimNext("worker-crashed", { leaseDurationMs: 50 });
+    expect(claimed1?.id).toBe(job.id);
+    expect(claimed1?.status).toBe("running");
+
+    // Simulate crash: wait past 50ms lease expiry without heartbeating.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    const recovered = await queue.recoverExpiredLeases();
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.status).toBe("failed");
+    expect(recovered[0]?.lease_owner).toBeNull();
+
+    const claimed2 = await queue.claimNext("worker-healthy", { leaseDurationMs: 10_000 });
+    expect(claimed2?.id).toBe(job.id);
+    expect(claimed2?.attempts).toBe(2);
+
+    const completed = await queue.complete(job.id, "worker-healthy");
+    expect(completed?.status).toBe("completed");
+  });
+
+  it("retries with backoff and moves to dead-letter state after maxAttempts", async () => {
+    const { job } = await queue.enqueue({
+      repoFullName: "acme/retry",
+      baseSha: "ccccccc",
+      headSha: "ddddddd",
+      maxAttempts: 3,
+      payload: {
+        repoPath: "/tmp/repo",
+        repoFullName: "acme/retry",
+        baseSha: "ccccccc",
+        headSha: "ddddddd",
+      },
+    });
+
+    // Attempt 1 -> failed with backoff
+    const c1 = await queue.claimNext("w1");
+    expect(c1?.attempts).toBe(1);
+    const f1 = await queue.fail(job.id, "w1", "transient error 1", {
+      baseBackoffMs: 25,
+      maxBackoffMs: 100,
+    });
+    expect(f1?.status).toBe("failed");
+
+    // Not claimable before backoff expires; wait past 25ms
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Attempt 2 -> failed
+    const c2 = await queue.claimNext("w2");
+    expect(c2?.attempts).toBe(2);
+    const f2 = await queue.fail(job.id, "w2", "transient error 2", {
+      baseBackoffMs: 25,
+      maxBackoffMs: 100,
+    });
+    expect(f2?.status).toBe("failed");
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    // Attempt 3 -> dead-lettered
+    const c3 = await queue.claimNext("w3");
+    expect(c3?.attempts).toBe(3);
+    const f3 = await queue.fail(job.id, "w3", "fatal error 3", {
+      baseBackoffMs: 25,
+      maxBackoffMs: 100,
+    });
+    expect(f3?.status).toBe("dead");
+    expect(f3?.last_error).toBe("fatal error 3");
+
+    // Dead job is never claimed again
+    expect(await queue.claimNext("w4")).toBeNull();
+  });
+
+  it("runs a queued compare job end-to-end via JobWorker and persists runs, samples, and verdicts", async () => {
+    const repoDir = await makeTempDir("pb-db-worker-repo-");
+    await git(repoDir, "init", "-b", "main");
+    await git(repoDir, "config", "user.email", "test@perfbisect.local");
+    await git(repoDir, "config", "user.name", "PerfBisect Test");
+    await writeFile(
+      path.join(repoDir, "perfbisect.yml"),
+      "run: node bench.js\nsamples: 12\nwarmup: 2\nthreshold_pct: 5\nalpha: 0.01\n",
+      "utf8",
+    );
+    await git(repoDir, "add", ".");
+    await git(repoDir, "commit", "-m", "base");
+    const baseSha = await git(repoDir, "rev-parse", "HEAD");
+
+    await writeFile(path.join(repoDir, "change.txt"), "slow", "utf8");
+    await git(repoDir, "add", ".");
+    await git(repoDir, "commit", "-m", "head");
+    const headSha = await git(repoDir, "rev-parse", "HEAD");
+
+    const { job } = await queue.enqueue({
+      repoFullName: "acme/worker-e2e",
+      baseSha,
+      headSha,
+      payload: {
+        repoPath: repoDir,
+        repoFullName: "acme/worker-e2e",
+        baseSha,
+        headSha,
+        runnerType: "fake",
+      },
+    });
+
+    const worker = new JobWorker({
+      queue,
+      db: conn.db,
+      gitService: new GitService(),
+      runnerFactory: () =>
+        new FakeRunner({
+          multipliersByCommit: { [baseSha]: 1.0, [headSha]: 1.25 },
+        }),
+      workerId: "worker-e2e",
+    });
+
+    const processed = await worker.runOnce();
+    expect(processed).toBe(true);
+
+    const updatedJob = await queue.getById(job.id);
+    expect(updatedJob?.status).toBe("completed");
+
+    const comparisons = await conn.db.selectFrom("comparisons").selectAll().execute();
+    expect(comparisons).toHaveLength(1);
+    expect(comparisons[0]?.verdict).toBe("regression");
+    expect(comparisons[0]?.benchmark_name).toBe("parse_json");
+
+    const sampleRows = await conn.db.selectFrom("benchmark_samples").selectAll().execute();
+    expect(sampleRows).toHaveLength(2);
+    expect(sampleRows[0]?.samples).toHaveLength(12);
+    expect(sampleRows[1]?.samples).toHaveLength(12);
+  });
+});

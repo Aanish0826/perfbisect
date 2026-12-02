@@ -12,6 +12,7 @@ import {
 } from "../src/pipeline/interleaved-executor.js";
 import {
   DEFAULT_DOCKER_LIMITS,
+  DockerRunner,
   buildDockerRunArgs,
   resolveDockerUser,
 } from "../src/runner/docker-runner.js";
@@ -272,6 +273,72 @@ describe("DockerRunner security argument builder", () => {
       user: resolveDockerUser("run", "linux", { uid: 1001, gid: 127 }),
     });
     expect(linuxRunArgs.join(" ")).toContain("--user 65534:65534");
+  });
+
+  it("preserves Windows drive letters, backslashes, and spaces in -v mount arguments", () => {
+    const winWorkspace = "D:\\FS project\\perfbisect-demo\\.perfbisect-prep\\workspace";
+    const winOutDir = "C:\\Users\\Demo User\\AppData\\Local\\Temp\\pb out";
+
+    const args = buildDockerRunArgs({
+      step: "run",
+      containerName: "pb-win-spaces",
+      image: "node:20-bookworm-slim",
+      command: "node bench.mjs",
+      workspaceHostPath: winWorkspace,
+      outHostDir: winOutDir,
+      limits: DEFAULT_DOCKER_LIMITS,
+    });
+
+    expect(args).toContain(`${winWorkspace}:/workspace:ro`);
+    expect(args).toContain(`${winOutDir}:/perfbisect-out:rw`);
+  });
+
+  it("logs docker run args, mounted host path, and directory listing when debug is enabled", async () => {
+    const wt = await makeTempDir("pb debug dir-");
+    await writeFile(path.join(wt, "bench.mjs"), "console.log(1);\n", "utf8");
+    await writeFile(path.join(wt, "perfbisect.yml"), "run: node bench.mjs\n", "utf8");
+
+    const debugEntries: Array<{
+      step: "setup" | "run";
+      dockerBin: string;
+      args: readonly string[];
+      workspaceHostPath: string;
+      workspaceEntries: readonly string[];
+    }> = [];
+
+    const runner = new DockerRunner({
+      dockerBin: "__nonexistent_docker_bin__",
+      debug: true,
+      debugLog: (entry) => {
+        debugEntries.push(entry);
+      },
+    });
+
+    const prepared = await runner.prepare({
+      commitSha: "abcdef0123456789abcdef0123456789abcdef01",
+      worktreePath: wt,
+      config: {
+        run: "node bench.mjs",
+        samples: 10,
+        warmup: 0,
+        threshold_pct: 5,
+        alpha: 0.01,
+        image: "node:20-bookworm-slim",
+        fail_on_regression: false,
+      },
+      runId: "debug-log-test",
+    });
+
+    try {
+      await expect(runner.run(prepared, { roundIndex: 0 })).rejects.toThrow();
+      expect(debugEntries).toHaveLength(1);
+      expect(debugEntries[0]?.step).toBe("run");
+      expect(debugEntries[0]?.workspaceHostPath).toBe(prepared.workspaceHostPath);
+      expect(debugEntries[0]?.workspaceEntries).toEqual(["bench.mjs", "perfbisect.yml"]);
+      expect(debugEntries[0]?.args).toContain(`${prepared.workspaceHostPath}:/workspace:ro`);
+    } finally {
+      await runner.cleanup(prepared);
+    }
   });
 });
 

@@ -1,0 +1,86 @@
+# PerfBisect
+
+**PerfBisect** runs pull-request benchmarks in hardened Docker containers, detects performance regressions with a two-sided Mann-Whitney U test + Holm correction + seeded bootstrap confidence intervals, and stores durable job queues, raw sample arrays, and comparison verdicts in PostgreSQL.
+
+## Current Status
+
+Implemented through **Phase 3**:
+
+- **Phase 1 & 1.5 (`@perfbisect/stats`, `@perfbisect/shared`)**: Mann-Whitney U (average tie-ranking, tie-corrected variance, 0.5 continuity correction), median ratio effect size with seeded bootstrap 95% CI, Holm-Bonferroni correction, direction-aware decision rule, SciPy 1.18.1 reference test suite, and Monte Carlo simulation report ([docs/stats.md](docs/stats.md)).
+- **Phase 2 (`@perfbisect/server`)**: Zod-validated `perfbisect.yml` and `$PERFBISECT_OUT` contracts, `DockerRunner` (argument-array spawning, `--network none` for `run`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit`, `--memory`/`--cpus`, non-root user, `--tmpfs /tmp`, `:ro` `.git`-free exported workspace, output size cap, `SIGKILL` timeout removal), `LocalRunner` (`PERFBISECT_UNSAFE_LOCAL=1` opt-in), `FakeRunner`, `GitService`, and interleaved A/B executor.
+- **Phase 3 (`@perfbisect/server`, `deploy/`)**: PostgreSQL 16 Docker Compose stack, plain SQL migrations, `SELECT ... FOR UPDATE SKIP LOCKED` job queue with leases/heartbeats/backoff/dead-lettering/idempotency ([docs/queue.md](docs/queue.md)), worker loop with `SIGTERM` drain/release, and the `perfbisect compare` CLI.
+
+## Try it in 2 minutes
+
+Generate a self-contained demo git repository from [examples/demo-bench](examples/demo-bench) with three commits (`C1` baseline, `C2` harmless refactor, `C3` ~30% CPU slowdown in `src/workload.mjs`):
+
+```powershell
+npm install
+npm run build
+docker pull node:20-bookworm-slim
+npm run demo:repo -- ./tmp-demo-repo
+```
+
+The command prints the three commit SHAs (`C1`, `C2`, `C3`) and the exact commands to run. Compare `C1` vs `C2` and `C1` vs `C3` inside isolated Docker containers:
+
+```powershell
+# Expected verdict: no_change (exit code 0)
+npm run cli -- compare ./tmp-demo-repo <C1> <C2> --runner docker
+
+# Expected verdict: regression (exit code 1)
+npm run cli -- compare ./tmp-demo-repo <C1> <C3> --runner docker
+```
+
+## Quick Start
+
+1. **Install dependencies and build workspaces** (Node 20+):
+
+   ```powershell
+   npm install
+   npm run build
+   ```
+
+2. **Start PostgreSQL locally** (optional; required for DB persistence and `npm run test:db`):
+
+   ```powershell
+   Copy-Item .env.example .env
+   docker compose -f deploy/docker-compose.yml up -d
+   ```
+
+3. **Run a local comparison via the CLI**:
+   ```powershell
+   # Using FakeRunner (no Docker required)
+   npm run cli -- compare <repoPath> <baseSha> <headSha> --runner fake
+
+   # Using DockerRunner (requires Docker and a repo with perfbisect.yml)
+   npm run cli -- compare <repoPath> <baseSha> <headSha> --runner docker
+   ```
+   When `DATABASE_URL` is set in the environment, `perfbisect compare` automatically runs pending SQL migrations and persists runs, sample arrays, environment fingerprints, and comparison verdicts to Postgres. Exit code is `0` for `no_change`/`improvement`, `1` when a regression is detected, and `2` on usage or runtime error.
+
+## Verification Suites
+
+- **Unit & non-Docker integration tests**:
+  ```powershell
+  npm test
+  ```
+- **PostgreSQL & job queue integration tests** (requires `DATABASE_URL` pointing to a running Postgres instance):
+  ```powershell
+  $env:DATABASE_URL="postgres://perfbisect:perfbisect@localhost:5432/perfbisect"
+  npm run test:db
+  ```
+- **Docker container isolation tests** (requires Docker):
+  ```powershell
+  docker pull node:20-bookworm-slim
+  npm run test:docker
+  ```
+- **Formatting, lint, and typecheck**:
+  ```powershell
+  npm run format:check
+  npm run lint
+  npm run typecheck
+  ```
+
+## Documentation
+
+- [Statistical Engine Simulation Report](docs/stats.md) — measured synthetic FPR, CV power sweep, SciPy reference verification, and normal-approximation caveats.
+- [PostgreSQL Schema & Job Queue](docs/queue.md) — schema, `FOR UPDATE SKIP LOCKED` claiming, lease recovery, and failure modes.

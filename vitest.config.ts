@@ -3,7 +3,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     include: ["packages/*/test/**/*.test.ts", "apps/*/test/**/*.test.ts"],
-    exclude: ["**/*.docker.test.ts", "**/node_modules/**", "**/dist/**"],
+    exclude: ["**/*.docker.test.ts", "**/*.db.test.ts", "**/node_modules/**", "**/dist/**"],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov"],
