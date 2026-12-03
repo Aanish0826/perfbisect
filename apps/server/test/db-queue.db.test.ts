@@ -4,9 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { PgApiReadStore } from "../src/api/store.js";
 import { createDbConnection, type DbConnection } from "../src/db/client.js";
 import { runMigrations } from "../src/db/migrate.js";
-import { getLatestBisectRunForCommits, getMemoizedBisectProbe } from "../src/db/repository.js";
+import {
+  getLatestBisectRunForCommits,
+  getMemoizedBisectProbe,
+  upsertRepositoryAndPullRequest,
+} from "../src/db/repository.js";
 import {
   assertCurrentDatabaseIsTest,
   prepareTestDatabase,
@@ -328,14 +333,38 @@ describe("Postgres database & job queue integration tests (requires DATABASE_URL
     const headSha = prCommits[3] ?? baseSha;
     const culpritSha = prCommits[2] ?? baseSha;
 
-    const { job: compareJob } = await queue.enqueue({
-      repoFullName: "acme/bisect-db-e2e",
+    // Seed repository and PR rows the same way webhook processing does in production.
+    const { repositoryId, pullRequestId } = await upsertRepositoryAndPullRequest(conn.db, {
+      githubRepoId: "9001",
+      owner: "acme",
+      name: "bisect-db-e2e",
+      fullName: "acme/bisect-db-e2e",
+      installationId: "42",
+      defaultBranch: "main",
+      prNumber: 9,
+      baseBranch: "main",
+      headBranch: "feat/multi-commit-regression",
       baseSha,
       headSha,
+      isFork: false,
+      state: "open",
+    });
+
+    const { job: compareJob } = await queue.enqueue({
+      repoFullName: "acme/bisect-db-e2e",
+      repositoryId,
+      installationId: "42",
       prNumber: 9,
+      baseSha,
+      headSha,
       payload: {
         repoPath: repoDir,
         repoFullName: "acme/bisect-db-e2e",
+        githubRepoId: "9001",
+        owner: "acme",
+        repoName: "bisect-db-e2e",
+        installationId: "42",
+        pullRequestId,
         baseSha,
         headSha,
         pullNumber: 9,
@@ -414,5 +443,108 @@ describe("Postgres database & job queue integration tests (requires DATABASE_URL
     expect(recheck.probesUsed).toBe(0);
     expect(recheck.cachedProbeHits).toBeGreaterThan(0);
     expect(recheckRunner.calls).toHaveLength(0);
+
+    // 4. Read-only dashboard store reads comparison, samples, history, and bisect rows
+    //    under an authorized viewer context (or explicit public demo allow-list).
+    const readStore = new PgApiReadStore(conn.db);
+    expect(await readStore.listRepositories([])).toEqual([]);
+    expect(await readStore.listPullRequests("acme", "bisect-db-e2e", [])).toBeNull();
+
+    const overview = await readStore.listRepositories(undefined);
+    expect(overview).toHaveLength(1);
+    expect(overview[0]?.fullName).toBe("acme/bisect-db-e2e");
+    expect(overview[0]?.prCount).toBe(1);
+    expect(overview[0]?.latestVerdict).toBe("regression");
+    expect(overview[0]?.latestPrNumber).toBe(9);
+
+    const pulls = await readStore.listPullRequests("acme", "bisect-db-e2e", undefined);
+    expect(pulls).toHaveLength(1);
+    expect(pulls?.[0]?.prNumber).toBe(9);
+    expect(pulls?.[0]?.bisectStatus).toBe("culprit_found");
+
+    const detail = await readStore.getPullRequestDetail("acme", "bisect-db-e2e", 9, undefined);
+    expect(detail?.comparisons.length).toBeGreaterThan(0);
+    expect(detail?.samples.length).toBeGreaterThan(0);
+    expect(detail?.bisect?.culpritSha).toBe(culpritSha);
+    expect((detail?.bisect?.probes.length ?? 0) > 0).toBe(true);
+
+    const history = await readStore.getRepoHistory("acme", "bisect-db-e2e", undefined, undefined);
+    expect(history?.availableBenchmarks.length).toBeGreaterThan(0);
+    expect((history?.points.length ?? 0) > 0).toBe(true);
+  });
+
+  it("PgApiReadStore hides non-public repositories from anonymous viewers and reveals them to authorized viewers", async () => {
+    await upsertRepositoryAndPullRequest(conn.db, {
+      githubRepoId: "9101",
+      owner: "public",
+      name: "demo-app",
+      fullName: "public/demo-app",
+      installationId: "10",
+      defaultBranch: "main",
+      prNumber: 1,
+      baseBranch: "main",
+      headBranch: "feat/demo",
+      baseSha: "1111111111111111111111111111111111111111",
+      headSha: "2222222222222222222222222222222222222222",
+      isFork: false,
+      state: "open",
+    });
+
+    await upsertRepositoryAndPullRequest(conn.db, {
+      githubRepoId: "9102",
+      owner: "private",
+      name: "internal-app",
+      fullName: "private/internal-app",
+      installationId: "11",
+      defaultBranch: "main",
+      prNumber: 7,
+      baseBranch: "main",
+      headBranch: "feat/secret",
+      baseSha: "3333333333333333333333333333333333333333",
+      headSha: "4444444444444444444444444444444444444444",
+      isFork: false,
+      state: "open",
+    });
+
+    const readStore = new PgApiReadStore(conn.db);
+    const publicDemoRepos = ["public/demo-app"];
+
+    // Anonymous viewer with empty PUBLIC_DEMO_REPOS sees nothing.
+    expect(await readStore.listRepositories([])).toEqual([]);
+    expect(await readStore.listPullRequests("private", "internal-app", [])).toBeNull();
+    expect(await readStore.listPullRequests("public", "demo-app", [])).toBeNull();
+
+    // Anonymous viewer with PUBLIC_DEMO_REPOS=["public/demo-app"] sees only public/demo-app;
+    // private/internal-app stays completely hidden across every read method.
+    const anonOverview = await readStore.listRepositories(publicDemoRepos);
+    expect(anonOverview.map((r) => r.fullName)).toEqual(["public/demo-app"]);
+    expect(await readStore.listPullRequests("private", "internal-app", publicDemoRepos)).toBeNull();
+    expect(
+      await readStore.getPullRequestDetail("private", "internal-app", 7, publicDemoRepos),
+    ).toBeNull();
+    expect(
+      await readStore.getRepoHistory("private", "internal-app", undefined, publicDemoRepos),
+    ).toBeNull();
+    expect(await readStore.listPullRequests("public", "demo-app", publicDemoRepos)).toHaveLength(1);
+
+    // Authorized viewer (undefined filter) sees both repositories and their pull requests.
+    const adminOverview = await readStore.listRepositories(undefined);
+    expect(adminOverview.map((r) => r.fullName).sort()).toEqual([
+      "private/internal-app",
+      "public/demo-app",
+    ]);
+    const privatePulls = await readStore.listPullRequests("private", "internal-app", undefined);
+    expect(privatePulls).toHaveLength(1);
+    expect(privatePulls?.[0]?.prNumber).toBe(7);
+    const privateDetail = await readStore.getPullRequestDetail(
+      "private",
+      "internal-app",
+      7,
+      undefined,
+    );
+    expect(privateDetail?.repository.fullName).toBe("private/internal-app");
+    expect(
+      await readStore.getRepoHistory("private", "internal-app", undefined, undefined),
+    ).not.toBeNull();
   });
 });

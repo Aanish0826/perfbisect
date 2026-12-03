@@ -98,6 +98,15 @@ npm run dev:smee
   npm run typecheck
   ```
 
+## Dashboard Screenshots
+
+> Add captured screenshots from `http://localhost:5173` into `docs/images/` once you run the dashboard locally against seeded demo data:
+>
+> - Overview: `docs/images/dashboard-overview.png` (repository cards, PR counts, latest verdicts)
+> - PR Detail: `docs/images/dashboard-pr-detail.png` (comparison table, sample dot plot, environment fingerprint, bisect timeline)
+> - Benchmark History: `docs/images/dashboard-history.png` (first-parent median + 95% CI bands + regression markers)
+> - Evaluation Harness: `docs/images/dashboard-evaluation.png` (published FPR / recall / noise CV / bisect charts & limitations)
+
 ## Documentation
 
 - [Statistical Engine Simulation Report](docs/stats.md) — measured synthetic FPR, CV power sweep, SciPy reference verification, and normal-approximation caveats.
@@ -105,3 +114,4 @@ npm run dev:smee
 - [GitHub App Setup & Security Model](docs/github-app.md) — permissions, events, `.env` secrets, `smee.io` local forwarding, fork gating, and container isolation.
 - [Statistical Auto-Bisect](docs/bisect.md) — binary search over first-parent commits, borderline extra sampling, probe memoization, budgets, and inconclusive failure modes.
 - [Evaluation Harness](docs/evaluation.md) — resumable A/A FPR, calibrated recall curve, noise CV, and bisect accuracy evaluation (`apps/eval`).
+- [Dashboard & Read-Only API](docs/dashboard.md) — `/api/*` endpoints, `PUBLIC_DEMO_REPOS` and `ADMIN_TOKEN` security model, React/SVG UI, and local setup.

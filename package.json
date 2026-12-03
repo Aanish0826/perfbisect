@@ -26,6 +26,9 @@
     "eval:simulated": "tsx apps/eval/src/cli.ts run --mode simulated",
     "demo:repo": "node scripts/make-demo-repo.mjs",
     "dev:server": "node --env-file=.env apps/server/dist/server.js",
+    "dev:api": "node --env-file=.env apps/server/dist/server.js --api-only",
+    "dev:web": "npm --workspace @perfbisect/web run dev",
+    "build:web": "npm --workspace @perfbisect/web run build",
     "dev:smee": "node scripts/dev-smee.mjs",
     "simulate": "tsx packages/stats/src/simulate.ts"
   },

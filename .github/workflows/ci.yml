@@ -20,6 +20,8 @@ jobs:
         run: npm run format:check
       - name: Build
         run: npm run build
+      - name: Build web dashboard
+        run: npm run build:web
       - name: Lint
         run: npm run lint
       - name: Typecheck

@@ -1,8 +1,14 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { loadGitHubAppEnvConfig } from "@perfbisect/shared";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { loadBaseEnvConfig, loadGitHubAppEnvConfig } from "@perfbisect/shared";
 import pino from "pino";
+import {
+  PgApiReadStore,
+  buildApiServer,
+  registerApiRoutes,
+  registerStaticDashboard,
+} from "./api/index.js";
 import { createDbConnection } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
 import { GitService } from "./git/git-service.js";
@@ -14,6 +20,55 @@ import { JobWorker } from "./queue/worker.js";
 import { DockerRunner } from "./runner/docker-runner.js";
 import { FakeRunner } from "./runner/fake-runner.js";
 import { LocalRunner } from "./runner/local-runner.js";
+
+function resolveRepoSubdir(...segments: string[]): string {
+  const thisDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.resolve(thisDir, "..", "..", "..", ...segments);
+}
+
+/** Starts only the read-only `/api/*` server and static SPA dashboard against Postgres (no GitHub App secrets required). */
+export async function startApiOnlyServer(): Promise<void> {
+  const env = loadBaseEnvConfig(process.env);
+  if (!env.DATABASE_URL) {
+    throw new Error("DATABASE_URL is required to start the PerfBisect API server");
+  }
+  const logger = pino({
+    level: env.LOG_LEVEL,
+    redact: {
+      paths: ["token", "secret", "privateKey", "authorization", "*.token", "*.secret"],
+      remove: true,
+    },
+  });
+
+  const dbConn = createDbConnection(env.DATABASE_URL);
+  await runMigrations(dbConn.pool);
+
+  const app = buildApiServer({
+    store: new PgApiReadStore(dbConn.db),
+    ...(env.ADMIN_TOKEN !== undefined ? { adminToken: env.ADMIN_TOKEN } : {}),
+    publicDemoRepos: env.PUBLIC_DEMO_REPOS,
+    dashboardBaseUrl: env.DASHBOARD_BASE_URL,
+    publishedEvalDir: resolveRepoSubdir("eval-results", "published"),
+    webDistDir: resolveRepoSubdir("apps", "web", "dist"),
+    logger,
+  });
+
+  await app.listen({ host: env.HOST, port: env.PORT });
+  logger.info({ host: env.HOST, port: env.PORT, apiOnly: true }, "PerfBisect API server listening");
+
+  const shutdown = async (): Promise<void> => {
+    logger.info("Shutting down PerfBisect API server");
+    await app.close();
+    await dbConn.close();
+  };
+
+  process.on("SIGTERM", () => {
+    void shutdown();
+  });
+  process.on("SIGINT", () => {
+    void shutdown();
+  });
+}
 
 /** Starts the PerfBisect GitHub App webhook server and Postgres job worker. */
 export async function startServer(): Promise<void> {
@@ -85,6 +140,19 @@ export async function startServer(): Promise<void> {
     logger,
   });
 
+  registerApiRoutes(app, {
+    store: new PgApiReadStore(dbConn.db),
+    ...(env.ADMIN_TOKEN !== undefined ? { adminToken: env.ADMIN_TOKEN } : {}),
+    publicDemoRepos: env.PUBLIC_DEMO_REPOS,
+    dashboardBaseUrl: env.DASHBOARD_BASE_URL,
+    publishedEvalDir: resolveRepoSubdir("eval-results", "published"),
+    logger,
+  });
+  registerStaticDashboard(app, {
+    webDistDir: resolveRepoSubdir("apps", "web", "dist"),
+    logger,
+  });
+
   worker.start();
   await app.listen({ host: env.HOST, port: env.PORT });
   logger.info({ host: env.HOST, port: env.PORT }, "PerfBisect server listening");
@@ -115,7 +183,8 @@ function isMainModule(): boolean {
 }
 
 if (isMainModule()) {
-  void startServer().catch((err: unknown) => {
+  const entry = process.argv.includes("--api-only") ? startApiOnlyServer : startServer;
+  void entry().catch((err: unknown) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
   });
