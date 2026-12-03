@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApiServer } from "../src/api/routes.js";
-import { sanitizePublicErrorText, type ApiReadStore } from "../src/api/store.js";
+import { sanitizePublicErrorText, type ApiReadStore, type Visibility } from "../src/api/store.js";
 import type {
   ApiHistoryResponse,
   ApiPullRequestDetail,
@@ -242,36 +242,36 @@ function makeFixtureStore(): ApiReadStore {
     ],
   });
 
-  const isAllowed = (fullName: string, allowedFullNames?: readonly string[]): boolean => {
+  const isAllowed = (fullName: string, visibility: Visibility): boolean => {
     if (!repos.some((r) => r.fullName === fullName)) return false;
-    if (allowedFullNames === undefined) return true;
-    const set = new Set(allowedFullNames.map((n) => n.toLowerCase()));
+    if (visibility.kind === "all") return true;
+    const set = new Set(visibility.names.map((n) => n.toLowerCase()));
     return set.has(fullName.toLowerCase());
   };
 
   return {
-    listRepositories: async (allowedFullNames) => {
+    listRepositories: async (visibility) => {
       await Promise.resolve();
-      if (allowedFullNames === undefined) return repos;
-      const set = new Set(allowedFullNames.map((n) => n.toLowerCase()));
+      if (visibility.kind === "all") return repos;
+      const set = new Set(visibility.names.map((n) => n.toLowerCase()));
       return repos.filter((r) => set.has(r.fullName.toLowerCase()));
     },
-    listPullRequests: async (owner, name, allowedFullNames) => {
+    listPullRequests: async (owner, name, visibility) => {
       await Promise.resolve();
       const fullName = `${owner}/${name}`;
-      if (!isAllowed(fullName, allowedFullNames)) return null;
+      if (!isAllowed(fullName, visibility)) return null;
       return makePrList(fullName);
     },
-    getPullRequestDetail: async (owner, name, prNumber, allowedFullNames) => {
+    getPullRequestDetail: async (owner, name, prNumber, visibility) => {
       await Promise.resolve();
       const fullName = `${owner}/${name}`;
-      if (!isAllowed(fullName, allowedFullNames) || prNumber !== 1) return null;
+      if (!isAllowed(fullName, visibility) || prNumber !== 1) return null;
       return makeDetail(owner, name, prNumber);
     },
-    getRepoHistory: async (owner, name, benchmark, allowedFullNames) => {
+    getRepoHistory: async (owner, name, visibility, benchmark) => {
       await Promise.resolve();
       const fullName = `${owner}/${name}`;
-      if (!isAllowed(fullName, allowedFullNames)) return null;
+      if (!isAllowed(fullName, visibility)) return null;
       return makeHistory(owner, name, benchmark);
     },
   };

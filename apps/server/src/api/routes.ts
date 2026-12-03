@@ -15,7 +15,7 @@ import {
   validatePrNumber,
   validateRepoSegment,
 } from "./security.js";
-import type { ApiReadStore } from "./store.js";
+import type { ApiReadStore, Visibility } from "./store.js";
 
 export const DEFAULT_MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
@@ -114,14 +114,15 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         owner: string,
         name: string,
         authHeader: string | string[] | undefined,
-      ): { allowed: boolean; allowedFullNames: readonly string[] | undefined } => {
+      ): { isAdmin: boolean; allowed: boolean; visibility: Visibility } => {
         const isAdmin = isAuthorizedAdminRequest(authHeader, deps.adminToken);
         if (isAdmin) {
-          return { allowed: true, allowedFullNames: undefined };
+          return { isAdmin: true, allowed: true, visibility: { kind: "all" } };
         }
         return {
+          isAdmin: false,
           allowed: isPublicDemoRepo(`${owner}/${name}`, deps.publicDemoRepos),
-          allowedFullNames: deps.publicDemoRepos,
+          visibility: { kind: "only", names: deps.publicDemoRepos },
         };
       };
 
@@ -138,10 +139,12 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
         if (deps.store === undefined) {
           return await reply.code(503).send({ error: "Database not configured" });
         }
-        const isAdmin = isAuthorizedAdminRequest(request.headers.authorization, deps.adminToken);
-        const repositories = await deps.store.listRepositories(
-          isAdmin ? undefined : deps.publicDemoRepos,
+        const { isAdmin, visibility } = resolveRepoVisibility(
+          "",
+          "",
+          request.headers.authorization,
         );
+        const repositories = await deps.store.listRepositories(visibility);
         return {
           repositories,
           authenticated: isAdmin,
@@ -166,12 +169,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
               .send({ error: err instanceof Error ? err.message : "Invalid repo" });
           }
 
-          const visibility = resolveRepoVisibility(owner, name, request.headers.authorization);
-          if (!visibility.allowed) {
+          const { allowed, visibility } = resolveRepoVisibility(
+            owner,
+            name,
+            request.headers.authorization,
+          );
+          if (!allowed) {
             return await reply.code(401).send({ error: "Unauthorized" });
           }
 
-          const pulls = await deps.store.listPullRequests(owner, name, visibility.allowedFullNames);
+          const pulls = await deps.store.listPullRequests(owner, name, visibility);
           if (pulls === null) {
             return await reply.code(404).send({ error: "Repository not found" });
           }
@@ -201,17 +208,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
               .send({ error: err instanceof Error ? err.message : "Invalid parameters" });
           }
 
-          const visibility = resolveRepoVisibility(owner, name, request.headers.authorization);
-          if (!visibility.allowed) {
+          const { allowed, visibility } = resolveRepoVisibility(
+            owner,
+            name,
+            request.headers.authorization,
+          );
+          if (!allowed) {
             return await reply.code(401).send({ error: "Unauthorized" });
           }
 
-          const detail = await deps.store.getPullRequestDetail(
-            owner,
-            name,
-            prNumber,
-            visibility.allowedFullNames,
-          );
+          const detail = await deps.store.getPullRequestDetail(owner, name, prNumber, visibility);
           if (detail === null) {
             return await reply.code(404).send({ error: "Pull request not found" });
           }
@@ -239,17 +245,16 @@ export function registerApiRoutes(app: FastifyInstance, deps: ApiDependencies): 
             .send({ error: err instanceof Error ? err.message : "Invalid parameters" });
         }
 
-        const visibility = resolveRepoVisibility(owner, name, request.headers.authorization);
-        if (!visibility.allowed) {
+        const { allowed, visibility } = resolveRepoVisibility(
+          owner,
+          name,
+          request.headers.authorization,
+        );
+        if (!allowed) {
           return await reply.code(401).send({ error: "Unauthorized" });
         }
 
-        const history = await deps.store.getRepoHistory(
-          owner,
-          name,
-          benchmark,
-          visibility.allowedFullNames,
-        );
+        const history = await deps.store.getRepoHistory(owner, name, visibility, benchmark);
         if (history === null) {
           return await reply.code(404).send({ error: "Repository not found" });
         }

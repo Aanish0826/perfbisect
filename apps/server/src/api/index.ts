@@ -17,7 +17,12 @@ export {
   validatePrNumber,
   validateRepoSegment,
 } from "./security.js";
-export { PgApiReadStore, sanitizePublicErrorText, type ApiReadStore } from "./store.js";
+export {
+  PgApiReadStore,
+  sanitizePublicErrorText,
+  type ApiReadStore,
+  type Visibility,
+} from "./store.js";
 export type {
   ApiBenchmarkSamples,
   ApiBisectProbe,

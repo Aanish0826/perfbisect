@@ -35,24 +35,32 @@ function combineVerdicts(verdicts: readonly Verdict[]): Verdict | null {
   return "no_change";
 }
 
+export type Visibility =
+  { readonly kind: "all" } | { readonly kind: "only"; readonly names: readonly string[] };
+
+function resolveAllowedRepoNames(visibility: Visibility): string[] | null {
+  if (visibility.kind === "all") return null;
+  return visibility.names.map((n) => n.trim().toLowerCase());
+}
+
 export interface ApiReadStore {
-  listRepositories(allowedFullNames?: readonly string[]): Promise<ApiRepositoryOverview[]>;
+  listRepositories(visibility: Visibility): Promise<ApiRepositoryOverview[]>;
   listPullRequests(
     owner: string,
     name: string,
-    allowedFullNames?: readonly string[],
+    visibility: Visibility,
   ): Promise<ApiPullRequestSummary[] | null>;
   getPullRequestDetail(
     owner: string,
     name: string,
     prNumber: number,
-    allowedFullNames?: readonly string[],
+    visibility: Visibility,
   ): Promise<ApiPullRequestDetail | null>;
   getRepoHistory(
     owner: string,
     name: string,
+    visibility: Visibility,
     benchmark?: string,
-    allowedFullNames?: readonly string[],
   ): Promise<ApiHistoryResponse | null>;
 }
 
@@ -64,10 +72,9 @@ export class PgApiReadStore implements ApiReadStore {
     this.db = db;
   }
 
-  public async listRepositories(
-    allowedFullNames?: readonly string[],
-  ): Promise<ApiRepositoryOverview[]> {
-    if (allowedFullNames !== undefined && allowedFullNames.length === 0) {
+  public async listRepositories(visibility: Visibility): Promise<ApiRepositoryOverview[]> {
+    const allowed = resolveAllowedRepoNames(visibility);
+    if (allowed !== null && allowed.length === 0) {
       return [];
     }
 
@@ -85,9 +92,8 @@ export class PgApiReadStore implements ApiReadStore {
       .orderBy("updated_at", "desc")
       .orderBy("id", "desc");
 
-    if (allowedFullNames !== undefined) {
-      const lowered = allowedFullNames.map((n) => n.trim().toLowerCase());
-      query = query.where(sql<boolean>`lower(full_name) = ANY(${lowered})`);
+    if (allowed !== null) {
+      query = query.where(sql<boolean>`lower(full_name) = ANY(${allowed})`);
     }
 
     const repos = await query.execute();
@@ -147,8 +153,9 @@ export class PgApiReadStore implements ApiReadStore {
     return results;
   }
 
-  private async findRepo(owner: string, name: string, allowedFullNames?: readonly string[]) {
-    if (allowedFullNames !== undefined && allowedFullNames.length === 0) {
+  private async findRepo(owner: string, name: string, visibility: Visibility) {
+    const allowed = resolveAllowedRepoNames(visibility);
+    if (allowed !== null && allowed.length === 0) {
       return undefined;
     }
 
@@ -158,9 +165,8 @@ export class PgApiReadStore implements ApiReadStore {
       .where(sql<boolean>`lower(owner) = ${owner.toLowerCase()}`)
       .where(sql<boolean>`lower(name) = ${name.toLowerCase()}`);
 
-    if (allowedFullNames !== undefined) {
-      const lowered = allowedFullNames.map((n) => n.trim().toLowerCase());
-      query = query.where(sql<boolean>`lower(full_name) = ANY(${lowered})`);
+    if (allowed !== null) {
+      query = query.where(sql<boolean>`lower(full_name) = ANY(${allowed})`);
     }
 
     return await query.limit(1).executeTakeFirst();
@@ -169,9 +175,9 @@ export class PgApiReadStore implements ApiReadStore {
   public async listPullRequests(
     owner: string,
     name: string,
-    allowedFullNames?: readonly string[],
+    visibility: Visibility,
   ): Promise<ApiPullRequestSummary[] | null> {
-    const repo = await this.findRepo(owner, name, allowedFullNames);
+    const repo = await this.findRepo(owner, name, visibility);
     if (repo === undefined) return null;
 
     const prs = await this.db
@@ -275,9 +281,9 @@ export class PgApiReadStore implements ApiReadStore {
     owner: string,
     name: string,
     prNumber: number,
-    allowedFullNames?: readonly string[],
+    visibility: Visibility,
   ): Promise<ApiPullRequestDetail | null> {
-    const repo = await this.findRepo(owner, name, allowedFullNames);
+    const repo = await this.findRepo(owner, name, visibility);
     if (repo === undefined) return null;
 
     const pr = await this.db
@@ -593,10 +599,10 @@ export class PgApiReadStore implements ApiReadStore {
   public async getRepoHistory(
     owner: string,
     name: string,
+    visibility: Visibility,
     benchmark?: string,
-    allowedFullNames?: readonly string[],
   ): Promise<ApiHistoryResponse | null> {
-    const repo = await this.findRepo(owner, name, allowedFullNames);
+    const repo = await this.findRepo(owner, name, visibility);
     if (repo === undefined) return null;
 
     const benchRows = await this.db

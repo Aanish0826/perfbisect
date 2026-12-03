@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { PgApiReadStore } from "../src/api/store.js";
+import { PgApiReadStore, type Visibility } from "../src/api/store.js";
 import { createDbConnection, type DbConnection } from "../src/db/client.js";
 import { runMigrations } from "../src/db/migrate.js";
 import {
@@ -447,28 +447,31 @@ describe("Postgres database & job queue integration tests (requires DATABASE_URL
     // 4. Read-only dashboard store reads comparison, samples, history, and bisect rows
     //    under an authorized viewer context (or explicit public demo allow-list).
     const readStore = new PgApiReadStore(conn.db);
-    expect(await readStore.listRepositories([])).toEqual([]);
-    expect(await readStore.listPullRequests("acme", "bisect-db-e2e", [])).toBeNull();
+    const anonEmpty: Visibility = { kind: "only", names: [] };
+    const authorizedAll: Visibility = { kind: "all" };
 
-    const overview = await readStore.listRepositories(undefined);
+    expect(await readStore.listRepositories(anonEmpty)).toEqual([]);
+    expect(await readStore.listPullRequests("acme", "bisect-db-e2e", anonEmpty)).toBeNull();
+
+    const overview = await readStore.listRepositories(authorizedAll);
     expect(overview).toHaveLength(1);
     expect(overview[0]?.fullName).toBe("acme/bisect-db-e2e");
     expect(overview[0]?.prCount).toBe(1);
     expect(overview[0]?.latestVerdict).toBe("regression");
     expect(overview[0]?.latestPrNumber).toBe(9);
 
-    const pulls = await readStore.listPullRequests("acme", "bisect-db-e2e", undefined);
+    const pulls = await readStore.listPullRequests("acme", "bisect-db-e2e", authorizedAll);
     expect(pulls).toHaveLength(1);
     expect(pulls?.[0]?.prNumber).toBe(9);
     expect(pulls?.[0]?.bisectStatus).toBe("culprit_found");
 
-    const detail = await readStore.getPullRequestDetail("acme", "bisect-db-e2e", 9, undefined);
+    const detail = await readStore.getPullRequestDetail("acme", "bisect-db-e2e", 9, authorizedAll);
     expect(detail?.comparisons.length).toBeGreaterThan(0);
     expect(detail?.samples.length).toBeGreaterThan(0);
     expect(detail?.bisect?.culpritSha).toBe(culpritSha);
     expect((detail?.bisect?.probes.length ?? 0) > 0).toBe(true);
 
-    const history = await readStore.getRepoHistory("acme", "bisect-db-e2e", undefined, undefined);
+    const history = await readStore.getRepoHistory("acme", "bisect-db-e2e", authorizedAll);
     expect(history?.availableBenchmarks.length).toBeGreaterThan(0);
     expect((history?.points.length ?? 0) > 0).toBe(true);
   });
@@ -507,44 +510,42 @@ describe("Postgres database & job queue integration tests (requires DATABASE_URL
     });
 
     const readStore = new PgApiReadStore(conn.db);
-    const publicDemoRepos = ["public/demo-app"];
+    const anonEmpty: Visibility = { kind: "only", names: [] };
+    const publicOnly: Visibility = { kind: "only", names: ["public/demo-app"] };
+    const authorizedAll: Visibility = { kind: "all" };
 
     // Anonymous viewer with empty PUBLIC_DEMO_REPOS sees nothing.
-    expect(await readStore.listRepositories([])).toEqual([]);
-    expect(await readStore.listPullRequests("private", "internal-app", [])).toBeNull();
-    expect(await readStore.listPullRequests("public", "demo-app", [])).toBeNull();
+    expect(await readStore.listRepositories(anonEmpty)).toEqual([]);
+    expect(await readStore.listPullRequests("private", "internal-app", anonEmpty)).toBeNull();
+    expect(await readStore.listPullRequests("public", "demo-app", anonEmpty)).toBeNull();
 
     // Anonymous viewer with PUBLIC_DEMO_REPOS=["public/demo-app"] sees only public/demo-app;
     // private/internal-app stays completely hidden across every read method.
-    const anonOverview = await readStore.listRepositories(publicDemoRepos);
+    const anonOverview = await readStore.listRepositories(publicOnly);
     expect(anonOverview.map((r) => r.fullName)).toEqual(["public/demo-app"]);
-    expect(await readStore.listPullRequests("private", "internal-app", publicDemoRepos)).toBeNull();
+    expect(await readStore.listPullRequests("private", "internal-app", publicOnly)).toBeNull();
     expect(
-      await readStore.getPullRequestDetail("private", "internal-app", 7, publicDemoRepos),
+      await readStore.getPullRequestDetail("private", "internal-app", 7, publicOnly),
     ).toBeNull();
-    expect(
-      await readStore.getRepoHistory("private", "internal-app", undefined, publicDemoRepos),
-    ).toBeNull();
-    expect(await readStore.listPullRequests("public", "demo-app", publicDemoRepos)).toHaveLength(1);
+    expect(await readStore.getRepoHistory("private", "internal-app", publicOnly)).toBeNull();
+    expect(await readStore.listPullRequests("public", "demo-app", publicOnly)).toHaveLength(1);
 
-    // Authorized viewer (undefined filter) sees both repositories and their pull requests.
-    const adminOverview = await readStore.listRepositories(undefined);
+    // Authorized viewer ({ kind: "all" }) sees both repositories and their pull requests.
+    const adminOverview = await readStore.listRepositories(authorizedAll);
     expect(adminOverview.map((r) => r.fullName).sort()).toEqual([
       "private/internal-app",
       "public/demo-app",
     ]);
-    const privatePulls = await readStore.listPullRequests("private", "internal-app", undefined);
+    const privatePulls = await readStore.listPullRequests("private", "internal-app", authorizedAll);
     expect(privatePulls).toHaveLength(1);
     expect(privatePulls?.[0]?.prNumber).toBe(7);
     const privateDetail = await readStore.getPullRequestDetail(
       "private",
       "internal-app",
       7,
-      undefined,
+      authorizedAll,
     );
     expect(privateDetail?.repository.fullName).toBe("private/internal-app");
-    expect(
-      await readStore.getRepoHistory("private", "internal-app", undefined, undefined),
-    ).not.toBeNull();
+    expect(await readStore.getRepoHistory("private", "internal-app", authorizedAll)).not.toBeNull();
   });
 });
