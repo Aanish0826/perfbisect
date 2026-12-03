@@ -26,7 +26,7 @@ const commonEnvSchema = z.object({
   DATABASE_URL: optionalNonEmptyString.pipe(postgresUrlSchema.optional()),
 
   GITHUB_APP_ID: optionalNonEmptyString.pipe(z.coerce.number().int().positive().optional()),
-  GITHUB_PRIVATE_KEY_PATH: optionalNonEmptyString,
+  GITHUB_APP_PRIVATE_KEY_PATH: optionalNonEmptyString,
   GITHUB_WEBHOOK_SECRET: optionalNonEmptyString,
 
   ADMIN_TOKEN: optionalNonEmptyString,
@@ -51,6 +51,7 @@ const commonEnvSchema = z.object({
   RUNNER_MAX_OUTPUT_BYTES: z.coerce.number().int().min(1024).max(67108864).default(1048576),
 
   WORKTREE_ROOT: z.string().min(1).default("./.perfbisect-worktrees"),
+  MIRROR_ROOT: z.string().min(1).default("./.perfbisect-mirrors"),
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(2),
   MAX_CONCURRENT_JOBS_PER_INSTALL: z.coerce.number().int().min(1).max(32).default(2),
   DASHBOARD_BASE_URL: z.string().url().default("http://localhost:5173"),
@@ -58,34 +59,36 @@ const commonEnvSchema = z.object({
 
 export type BaseEnvConfig = z.infer<typeof commonEnvSchema>;
 
-export interface ServerEnvConfig extends Omit<
+export interface GitHubAppEnvConfig extends Omit<
   BaseEnvConfig,
-  | "DATABASE_URL"
-  | "GITHUB_APP_ID"
-  | "GITHUB_PRIVATE_KEY_PATH"
-  | "GITHUB_WEBHOOK_SECRET"
-  | "ADMIN_TOKEN"
+  "DATABASE_URL" | "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY_PATH" | "GITHUB_WEBHOOK_SECRET"
 > {
   DATABASE_URL: string;
   GITHUB_APP_ID: number;
-  GITHUB_PRIVATE_KEY_PATH: string;
+  GITHUB_APP_PRIVATE_KEY_PATH: string;
   GITHUB_WEBHOOK_SECRET: string;
+}
+
+export interface ServerEnvConfig extends GitHubAppEnvConfig {
   ADMIN_TOKEN: string;
 }
 
-const serverRequiredEnvSchema = commonEnvSchema.extend({
+const githubAppRequiredEnvSchema = commonEnvSchema.extend({
   DATABASE_URL: postgresUrlSchema,
   GITHUB_APP_ID: z.coerce.number().int().positive(),
-  GITHUB_PRIVATE_KEY_PATH: z.string().min(1),
+  GITHUB_APP_PRIVATE_KEY_PATH: z.string().min(1),
   GITHUB_WEBHOOK_SECRET: z.string().min(16, {
     message: "must be at least 16 characters",
   }),
+});
+
+const serverRequiredEnvSchema = githubAppRequiredEnvSchema.extend({
   ADMIN_TOKEN: z.string().min(16, {
     message: "must be at least 16 characters",
   }),
 });
 
-/** Error thrown when environment configuration fails validation. Never includes secret values. */
+/** Error raised when environment configuration fails validation. Never includes secret values. */
 export class EnvConfigError extends Error {
   public readonly issues: readonly string[];
 
@@ -118,7 +121,21 @@ export function loadBaseEnvConfig(
 }
 
 /**
- * Validates environment variables for server/worker execution.
+ * Validates environment variables required to run the GitHub App webhook server & worker.
+ * Fails fast if DATABASE_URL, GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH, or GITHUB_WEBHOOK_SECRET are missing.
+ */
+export function loadGitHubAppEnvConfig(
+  rawEnv: Readonly<Record<string, string | undefined>> = process.env,
+): GitHubAppEnvConfig {
+  const parsed = githubAppRequiredEnvSchema.safeParse(rawEnv);
+  if (!parsed.success) {
+    throw new EnvConfigError(formatZodIssues(parsed.error));
+  }
+  return parsed.data;
+}
+
+/**
+ * Validates environment variables for full server execution including admin dashboard auth.
  * Fails closed if database, GitHub App credentials, webhook secret, or admin token are missing.
  */
 export function loadServerEnvConfig(

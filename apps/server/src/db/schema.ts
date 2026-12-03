@@ -14,6 +14,13 @@ export interface JobPayload {
   headSha: string;
   pullNumber?: number;
   runnerType?: "docker" | "local" | "fake";
+  repoUrl?: string;
+  owner?: string;
+  repoName?: string;
+  installationId?: string;
+  checkRunId?: number;
+  pullRequestId?: string;
+  githubRepoId?: string;
 }
 
 export interface RepositoriesTable {
@@ -39,6 +46,7 @@ export interface PullRequestsTable {
   head_sha: string;
   is_fork: Generated<boolean>;
   comment_id: string | null;
+  last_check_run_id: string | null;
   state: Generated<string>;
   created_at: Timestamp;
   updated_at: Timestamp;
@@ -123,6 +131,7 @@ export interface JobsTable {
   repository_id: string | null;
   installation_id: string | null;
   pr_number: number | null;
+  check_run_id: string | null;
   base_sha: string;
   head_sha: string;
   benchmark_scope: Generated<string>;
@@ -141,6 +150,12 @@ export interface JobsTable {
   updated_at: Timestamp;
 }
 
+export interface WebhookDeliveriesTable {
+  delivery_id: string;
+  event_name: string;
+  received_at: Timestamp;
+}
+
 export interface SchemaMigrationsTable {
   version: string;
   applied_at: Timestamp;
@@ -155,6 +170,7 @@ export interface Database {
   benchmark_samples: BenchmarkSamplesTable;
   comparisons: ComparisonsTable;
   jobs: JobsTable;
+  webhook_deliveries: WebhookDeliveriesTable;
   schema_migrations: SchemaMigrationsTable;
 }
 

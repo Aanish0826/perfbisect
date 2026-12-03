@@ -22,6 +22,8 @@
     "build": "npm run --workspaces --if-present build",
     "cli": "tsx apps/server/src/cli.ts",
     "demo:repo": "node scripts/make-demo-repo.mjs",
+    "dev:server": "node --env-file=.env apps/server/dist/server.js",
+    "dev:smee": "node scripts/dev-smee.mjs",
     "simulate": "tsx packages/stats/src/simulate.ts"
   },
   "devDependencies": {

@@ -82,3 +82,11 @@ queued / failed ──(claimNext)──▶ running
    - If the job exceeds `drainTimeoutMs`, the worker calls `queue.release(jobId, workerId)`, returning it to `'queued'` and decrementing `attempts` so a clean deploy does not consume retry budget.
 4. **Lost lease / split-brain completion**:
    - `heartbeat`, `complete`, `fail`, and `release` all require `WHERE id = $1 AND status = 'running' AND lease_owner = $2`. If a paused worker loses its lease to recovery and later wakes up, its `complete`/`heartbeat` updates 0 rows instead of overwriting the new owner's state.
+
+## Isolated Database Integration Tests (`npm run test:db`)
+
+The DB integration suite ([vitest.db.config.ts](../vitest.db.config.ts), [db-global-setup.ts](../apps/server/test/db-global-setup.ts), and [test-database.ts](../apps/server/src/db/test-database.ts)) is isolated from any running dev server sharing the same Postgres instance:
+
+- Derives `<db>_test` from `DATABASE_URL` when the database name does not already end with `_test` (for example `perfbisect` → `perfbisect_test`), or uses `TEST_DATABASE_URL` when set.
+- Refuses to execute if the resolved database name (or live `SELECT current_database()`) does not end with `_test`.
+- Connects to the `postgres` maintenance database to run `CREATE DATABASE "<name>_test"` if missing, applies SQL migrations in `<name>_test`, and truncates all non-migration tables (`RESTART IDENTITY CASCADE`) at the start of the test run and between tests.

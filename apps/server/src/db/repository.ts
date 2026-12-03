@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { EnvironmentFingerprint, PerfBisectConfig } from "@perfbisect/shared";
-import type { ComparisonReport } from "@perfbisect/stats";
+import type { BenchmarkVerdict, ComparisonReport, Verdict } from "@perfbisect/stats";
 import type { Kysely } from "kysely";
 import type { BenchmarkSeries } from "../pipeline/interleaved-executor.js";
 import type { Database } from "./schema.js";
@@ -57,6 +57,106 @@ function splitRepoFullName(fullName: string): { owner: string; name: string } {
     return { owner, name };
   }
   return { owner: "local", name: fullName || "repo" };
+}
+
+export interface UpsertPullRequestInput {
+  githubRepoId: string;
+  owner: string;
+  name: string;
+  fullName: string;
+  installationId: string;
+  defaultBranch: string;
+  prNumber: number;
+  baseBranch: string;
+  headBranch: string;
+  baseSha: string;
+  headSha: string;
+  isFork: boolean;
+  state: string;
+}
+
+/**
+ * Upserts a repository and pull request record, returning their IDs.
+ */
+export async function upsertRepositoryAndPullRequest(
+  db: Kysely<Database>,
+  input: UpsertPullRequestInput,
+): Promise<{ repositoryId: string; pullRequestId: string }> {
+  return await db.transaction().execute(async (trx) => {
+    const repoRow = await trx
+      .insertInto("repositories")
+      .values({
+        github_repo_id: input.githubRepoId,
+        owner: input.owner,
+        name: input.name,
+        full_name: input.fullName,
+        installation_id: input.installationId,
+        default_branch: input.defaultBranch,
+        updated_at: new Date(),
+      })
+      .onConflict((oc) =>
+        oc.column("full_name").doUpdateSet({
+          github_repo_id: input.githubRepoId,
+          owner: input.owner,
+          name: input.name,
+          installation_id: input.installationId,
+          default_branch: input.defaultBranch,
+          updated_at: new Date(),
+        }),
+      )
+      .returning("id")
+      .executeTakeFirstOrThrow();
+
+    const prRow = await trx
+      .insertInto("pull_requests")
+      .values({
+        repository_id: repoRow.id,
+        pr_number: input.prNumber,
+        base_branch: input.baseBranch,
+        head_branch: input.headBranch,
+        base_sha: input.baseSha,
+        head_sha: input.headSha,
+        is_fork: input.isFork,
+        state: input.state,
+        updated_at: new Date(),
+      })
+      .onConflict((oc) =>
+        oc.columns(["repository_id", "pr_number"]).doUpdateSet({
+          base_branch: input.baseBranch,
+          head_branch: input.headBranch,
+          base_sha: input.baseSha,
+          head_sha: input.headSha,
+          is_fork: input.isFork,
+          state: input.state,
+          updated_at: new Date(),
+        }),
+      )
+      .returning("id")
+      .executeTakeFirstOrThrow();
+
+    return {
+      repositoryId: repoRow.id,
+      pullRequestId: prRow.id,
+    };
+  });
+}
+
+export async function updatePullRequestCommentAndCheck(
+  db: Kysely<Database>,
+  pullRequestId: string,
+  updates: { commentId?: string; lastCheckRunId?: string },
+): Promise<void> {
+  await db
+    .updateTable("pull_requests")
+    .set({
+      ...(updates.commentId !== undefined ? { comment_id: updates.commentId } : {}),
+      ...(updates.lastCheckRunId !== undefined
+        ? { last_check_run_id: updates.lastCheckRunId }
+        : {}),
+      updated_at: new Date(),
+    })
+    .where("id", "=", pullRequestId)
+    .execute();
 }
 
 /**
@@ -226,4 +326,146 @@ export async function persistComparisonResult(
       comparisonIds,
     };
   });
+}
+
+export interface StoredComparisonResult {
+  report: ComparisonReport;
+  fingerprint: EnvironmentFingerprint;
+  failOnRegression: boolean;
+  samplesPerCommit: number;
+  warmupDiscarded: number;
+}
+
+/**
+ * Loads the most recent persisted statistical comparison and environment metadata
+ * for `(repositoryId, baseSha, headSha)` so completed duplicate jobs can re-post
+ * their Check Run and PR comment without re-running benchmarks.
+ */
+export async function getStoredComparisonForCommits(
+  db: Kysely<Database>,
+  params: {
+    repositoryId: string;
+    baseSha: string;
+    headSha: string;
+  },
+): Promise<StoredComparisonResult | null> {
+  const latest = await db
+    .selectFrom("comparisons")
+    .select(["head_run_id", "alpha", "threshold_pct"])
+    .where("repository_id", "=", params.repositoryId)
+    .where("base_sha", "=", params.baseSha)
+    .where("head_sha", "=", params.headSha)
+    .orderBy("created_at", "desc")
+    .orderBy("id", "desc")
+    .limit(1)
+    .executeTakeFirst();
+
+  if (latest === undefined) {
+    return null;
+  }
+
+  const rows = await db
+    .selectFrom("comparisons")
+    .selectAll()
+    .where("repository_id", "=", params.repositoryId)
+    .where("head_run_id", "=", latest.head_run_id)
+    .where("base_sha", "=", params.baseSha)
+    .where("head_sha", "=", params.headSha)
+    .orderBy("id", "asc")
+    .execute();
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  const runRow = await db
+    .selectFrom("benchmark_runs")
+    .select(["fingerprint_id", "config_snapshot", "runner_type"])
+    .where("id", "=", latest.head_run_id)
+    .executeTakeFirst();
+
+  if (runRow === undefined) {
+    return null;
+  }
+
+  const fpRow = await db
+    .selectFrom("environment_fingerprints")
+    .selectAll()
+    .where("id", "=", runRow.fingerprint_id)
+    .executeTakeFirst();
+
+  if (fpRow === undefined) {
+    return null;
+  }
+
+  const benchmarks: BenchmarkVerdict[] = rows.map((row) => {
+    const ciLower = row.ci_lower;
+    const ciUpper = row.ci_upper;
+    return {
+      name: row.benchmark_name,
+      unit: row.unit,
+      direction: row.direction,
+      mannWhitney: {
+        u: row.u_statistic,
+        u1: row.u_statistic,
+        u2: 0,
+        n1: runRow.config_snapshot.samples,
+        n2: runRow.config_snapshot.samples,
+        meanU: 0,
+        stdU: 0,
+        tieCorrectionSum: 0,
+        z: 0,
+        pValue: row.p_value,
+      },
+      adjustedPValue: row.adjusted_p_value,
+      effect: {
+        baseMedian: row.base_median,
+        headMedian: row.head_median,
+        estimate: row.effect_estimate,
+        changePct: row.change_pct,
+        ciLower,
+        ciUpper,
+        ciLowerPct: ciLower * 100,
+        ciUpperPct: ciUpper * 100,
+        iterations: 0,
+        seed: 0,
+      },
+      verdict: row.verdict,
+    };
+  });
+
+  let overallVerdict: Verdict = "no_change";
+  if (benchmarks.some((b) => b.verdict === "regression")) {
+    overallVerdict = "regression";
+  } else if (benchmarks.some((b) => b.verdict === "improvement")) {
+    overallVerdict = "improvement";
+  }
+
+  const runnerType =
+    fpRow.runner_type === "docker" || fpRow.runner_type === "local" || fpRow.runner_type === "fake"
+      ? fpRow.runner_type
+      : "docker";
+
+  const fingerprint: EnvironmentFingerprint = {
+    os: fpRow.os,
+    arch: fpRow.arch,
+    cpuModel: fpRow.cpu_model,
+    cpuCores: fpRow.cpu_cores,
+    runnerType,
+    ...(fpRow.image !== null ? { image: fpRow.image } : {}),
+    ...(fpRow.container_limits !== null ? { containerLimits: fpRow.container_limits } : {}),
+  };
+
+  return {
+    report: {
+      overallVerdict,
+      alpha: latest.alpha,
+      thresholdPct: latest.threshold_pct,
+      benchmarks,
+    },
+    fingerprint,
+    failOnRegression: runRow.config_snapshot.fail_on_regression,
+    samplesPerCommit: runRow.config_snapshot.samples,
+    warmupDiscarded: runRow.config_snapshot.warmup,
+  };
 }

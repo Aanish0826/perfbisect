@@ -13,8 +13,12 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@octokit/plugin-retry": "^7.1.5",
+    "@octokit/plugin-throttling": "^9.4.0",
+    "@octokit/rest": "^21.1.1",
     "@perfbisect/shared": "*",
     "@perfbisect/stats": "*",
+    "fastify": "^5.2.1",
     "kysely": "^0.27.6",
     "pg": "^8.13.3",
     "pino": "^9.6.0"

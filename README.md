@@ -4,11 +4,12 @@
 
 ## Current Status
 
-Implemented through **Phase 3**:
+Implemented through **Phase 4**:
 
 - **Phase 1 & 1.5 (`@perfbisect/stats`, `@perfbisect/shared`)**: Mann-Whitney U (average tie-ranking, tie-corrected variance, 0.5 continuity correction), median ratio effect size with seeded bootstrap 95% CI, Holm-Bonferroni correction, direction-aware decision rule, SciPy 1.18.1 reference test suite, and Monte Carlo simulation report ([docs/stats.md](docs/stats.md)).
 - **Phase 2 (`@perfbisect/server`)**: Zod-validated `perfbisect.yml` and `$PERFBISECT_OUT` contracts, `DockerRunner` (argument-array spawning, `--network none` for `run`, `--read-only`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--pids-limit`, `--memory`/`--cpus`, non-root user, `--tmpfs /tmp`, `:ro` `.git`-free exported workspace, output size cap, `SIGKILL` timeout removal), `LocalRunner` (`PERFBISECT_UNSAFE_LOCAL=1` opt-in), `FakeRunner`, `GitService`, and interleaved A/B executor.
 - **Phase 3 (`@perfbisect/server`, `deploy/`)**: PostgreSQL 16 Docker Compose stack, plain SQL migrations, `SELECT ... FOR UPDATE SKIP LOCKED` job queue with leases/heartbeats/backoff/dead-lettering/idempotency ([docs/queue.md](docs/queue.md)), worker loop with `SIGTERM` drain/release, and the `perfbisect compare` CLI.
+- **Phase 4 (`@perfbisect/server`)**: Fastify GitHub App webhook receiver (raw-body HMAC-SHA256 verification, `X-GitHub-Delivery` replay protection, `pull_request` routing with `merge-base` baseline and older-job cancellation, fork gating via `perfbisect:run`), RS256 App JWT + cached installation tokens via `@octokit/rest` (throttling + retry), Checks API lifecycle (`queued` → `in_progress` → `completed`), single upserted PR comment (`<!-- perfbisect:v1 -->`), and `npm run dev:smee` ([docs/github-app.md](docs/github-app.md)).
 
 ## Try it in 2 minutes
 
@@ -57,13 +58,30 @@ npm run cli -- compare ./tmp-demo-repo <C1> <C3> --runner docker
    ```
    When `DATABASE_URL` is set in the environment, `perfbisect compare` automatically runs pending SQL migrations and persists runs, sample arrays, environment fingerprints, and comparison verdicts to Postgres. Exit code is `0` for `no_change`/`improvement`, `1` when a regression is detected, and `2` on usage or runtime error.
 
+## GitHub App Local Dev
+
+After filling in `.env` (see [docs/github-app.md](docs/github-app.md)):
+
+```powershell
+npm run build
+npm run dev:server
+```
+
+In a second terminal, forward your `smee.io` channel (read from `.env`):
+
+```powershell
+npm run dev:smee
+```
+
+> **Windows note (`localhost` vs `127.0.0.1`)**: On Windows, `localhost` may resolve to IPv6 `::1` while the server listens on IPv4 (`0.0.0.0`). `npm run dev:smee` targets `http://127.0.0.1:<PORT>/webhook` directly to avoid `ECONNREFUSED ::1`.
+
 ## Verification Suites
 
 - **Unit & non-Docker integration tests**:
   ```powershell
   npm test
   ```
-- **PostgreSQL & job queue integration tests** (requires `DATABASE_URL` pointing to a running Postgres instance):
+- **PostgreSQL & job queue integration tests** (requires `DATABASE_URL` pointing to a running Postgres instance; automatically derives and creates an isolated `_test` database such as `perfbisect_test` via the `postgres` maintenance database, runs migrations, truncates its tables at startup, and refuses to run unless the resolved database name ends with `_test` so a running dev server is never affected):
   ```powershell
   $env:DATABASE_URL="postgres://perfbisect:perfbisect@localhost:5432/perfbisect"
   npm run test:db
@@ -84,3 +102,4 @@ npm run cli -- compare ./tmp-demo-repo <C1> <C3> --runner docker
 
 - [Statistical Engine Simulation Report](docs/stats.md) — measured synthetic FPR, CV power sweep, SciPy reference verification, and normal-approximation caveats.
 - [PostgreSQL Schema & Job Queue](docs/queue.md) — schema, `FOR UPDATE SKIP LOCKED` claiming, lease recovery, and failure modes.
+- [GitHub App Setup & Security Model](docs/github-app.md) — permissions, events, `.env` secrets, `smee.io` local forwarding, fork gating, and container isolation.

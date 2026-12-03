@@ -6,6 +6,12 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createDbConnection, type DbConnection } from "../src/db/client.js";
 import { runMigrations } from "../src/db/migrate.js";
+import {
+  assertCurrentDatabaseIsTest,
+  prepareTestDatabase,
+  resolveTestDatabaseUrls,
+  truncateTestTables,
+} from "../src/db/test-database.js";
 import { GitService } from "../src/git/git-service.js";
 import { PgJobQueue } from "../src/queue/pg-queue.js";
 import { JobWorker } from "../src/queue/worker.js";
@@ -30,21 +36,20 @@ describe("Postgres database & job queue integration tests (requires DATABASE_URL
   let queue: PgJobQueue;
 
   beforeAll(async () => {
-    const databaseUrl = process.env["DATABASE_URL"];
-    if (!databaseUrl) {
-      throw new Error(
-        "DATABASE_URL is required to run db-queue.db.test.ts (start Postgres with deploy/docker-compose.yml)",
-      );
+    const resolved = resolveTestDatabaseUrls({
+      databaseUrl: process.env["DATABASE_URL"],
+      testDatabaseUrl: process.env["TEST_DATABASE_URL"],
+    });
+    if (process.env["PERFBISECT_DB_SETUP_DONE"] !== resolved.testDatabaseUrl) {
+      await prepareTestDatabase(process.env);
     }
-    conn = createDbConnection(databaseUrl, 20);
-    await runMigrations(conn.pool);
+    conn = createDbConnection(resolved.testDatabaseUrl, 20);
+    await assertCurrentDatabaseIsTest(conn.pool);
     queue = new PgJobQueue(conn.pool);
   });
 
   beforeEach(async () => {
-    await conn.pool.query(
-      "TRUNCATE TABLE comparisons, benchmark_samples, benchmark_runs, environment_fingerprints, commits, pull_requests, jobs, repositories RESTART IDENTITY CASCADE",
-    );
+    await truncateTestTables(conn.pool);
   });
 
   afterAll(async () => {

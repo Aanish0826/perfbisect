@@ -123,6 +123,7 @@ describe("JobWorker graceful shutdown", () => {
       repository_id: null,
       installation_id: null,
       pr_number: null,
+      check_run_id: null,
       base_sha: "aaaaaaa",
       head_sha: "bbbbbbb",
       benchmark_scope: "all",
@@ -150,6 +151,8 @@ describe("JobWorker graceful shutdown", () => {
     const releaseSpy = vi.fn().mockResolvedValue(fakeJob);
     const mockQueue: JobQueue = {
       enqueue: vi.fn(),
+      findByIdempotencyKey: vi.fn().mockResolvedValue(null),
+      requeue: vi.fn().mockResolvedValue(null),
       claimNext: vi.fn().mockResolvedValue(fakeJob),
       heartbeat: vi.fn().mockResolvedValue(true),
       complete: vi.fn().mockResolvedValue(fakeJob),

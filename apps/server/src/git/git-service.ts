@@ -259,6 +259,14 @@ export class GitService {
     return await this.execGit(["-C", repoDir, "show", `${sha}:${cleanPath}`]);
   }
 
+  /** Computes the git merge-base SHA between `baseSha` and `headSha`. */
+  public async mergeBase(repoDir: string, baseSha: string, headSha: string): Promise<string> {
+    const base = validateCommitSha(baseSha, "baseSha");
+    const head = validateCommitSha(headSha, "headSha");
+    const stdout = await this.execGit(["-C", repoDir, "merge-base", base, head]);
+    return validateCommitSha(stdout.trim(), "mergeBaseSha");
+  }
+
   /**
    * Linearizes commit history between `baseSha` (exclusive) and `headSha` (inclusive)
    * following `--first-parent` in chronological order (oldest -> newest).

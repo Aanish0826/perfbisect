@@ -15,6 +15,7 @@ export interface EnqueueJobInput {
   repositoryId?: string | null;
   installationId?: string | null;
   prNumber?: number | null;
+  checkRunId?: string | null;
   baseSha: string;
   headSha: string;
   benchmarkScope?: string;
@@ -37,8 +38,24 @@ export interface FailOptions {
   maxBackoffMs?: number;
 }
 
+export interface IdempotencyLookupInput {
+  repoFullName: string;
+  baseSha: string;
+  headSha: string;
+  benchmarkScope?: string;
+}
+
+export interface RequeueJobInput {
+  prNumber?: number | null;
+  checkRunId?: string | null;
+  installationId?: string | null;
+  payload?: JobPayload;
+}
+
 export interface JobQueue {
   enqueue(input: EnqueueJobInput): Promise<EnqueueResult>;
+  findByIdempotencyKey(input: IdempotencyLookupInput): Promise<JobRow | null>;
+  requeue(jobId: string, input?: RequeueJobInput): Promise<JobRow | null>;
   claimNext(workerId: string, options?: ClaimOptions): Promise<JobRow | null>;
   heartbeat(jobId: string, workerId: string, leaseDurationMs?: number): Promise<boolean>;
   complete(jobId: string, workerId: string): Promise<JobRow | null>;
@@ -84,13 +101,14 @@ export class PgJobQueue implements JobQueue {
          repository_id,
          installation_id,
          pr_number,
+         check_run_id,
          base_sha,
          head_sha,
          benchmark_scope,
          payload,
          max_attempts
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11)
        ON CONFLICT (idempotency_key) DO NOTHING
        RETURNING *`,
       [
@@ -99,6 +117,7 @@ export class PgJobQueue implements JobQueue {
         input.repositoryId ?? null,
         input.installationId ?? null,
         input.prNumber ?? null,
+        input.checkRunId ?? null,
         input.baseSha,
         input.headSha,
         benchmarkScope,
@@ -306,6 +325,50 @@ export class PgJobQueue implements JobQueue {
 
   public async getById(jobId: string): Promise<JobRow | null> {
     const res = await this.pool.query<JobRow>("SELECT * FROM jobs WHERE id = $1", [jobId]);
+    return res.rows[0] ?? null;
+  }
+
+  public async findByIdempotencyKey(input: IdempotencyLookupInput): Promise<JobRow | null> {
+    const key = buildJobIdempotencyKey({
+      repo: input.repoFullName,
+      baseSha: input.baseSha,
+      headSha: input.headSha,
+      benchmark: input.benchmarkScope ?? "all",
+    });
+    const res = await this.pool.query<JobRow>("SELECT * FROM jobs WHERE idempotency_key = $1", [
+      key,
+    ]);
+    return res.rows[0] ?? null;
+  }
+
+  public async requeue(jobId: string, input: RequeueJobInput = {}): Promise<JobRow | null> {
+    const res = await this.pool.query<JobRow>(
+      `UPDATE jobs
+       SET status = 'queued',
+           attempts = 0,
+           available_at = now(),
+           lease_owner = NULL,
+           lease_expires_at = NULL,
+           heartbeat_at = NULL,
+           last_error = NULL,
+           started_at = NULL,
+           completed_at = NULL,
+           check_run_id = COALESCE($2, check_run_id),
+           pr_number = COALESCE($3, pr_number),
+           installation_id = COALESCE($4, installation_id),
+           payload = COALESCE($5::jsonb, payload),
+           updated_at = now()
+       WHERE id = $1
+         AND status IN ('failed', 'dead', 'cancelled', 'completed')
+       RETURNING *`,
+      [
+        jobId,
+        input.checkRunId ?? null,
+        input.prNumber ?? null,
+        input.installationId ?? null,
+        input.payload !== undefined ? JSON.stringify(input.payload) : null,
+      ],
+    );
     return res.rows[0] ?? null;
   }
 }

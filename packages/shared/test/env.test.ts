@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { EnvConfigError, loadBaseEnvConfig, loadServerEnvConfig } from "../src/env.js";
+import {
+  EnvConfigError,
+  loadBaseEnvConfig,
+  loadGitHubAppEnvConfig,
+  loadServerEnvConfig,
+} from "../src/env.js";
 
 describe("loadBaseEnvConfig", () => {
   it("applies safe defaults when optional variables are omitted", () => {
@@ -32,14 +37,31 @@ describe("loadBaseEnvConfig", () => {
   });
 });
 
-describe("loadServerEnvConfig", () => {
-  const validServerEnv: Record<string, string> = {
+describe("loadGitHubAppEnvConfig and loadServerEnvConfig", () => {
+  const validGitHubEnv: Record<string, string> = {
     DATABASE_URL: "postgres://perfbisect:perfbisect@localhost:5432/perfbisect",
     GITHUB_APP_ID: "12345",
-    GITHUB_PRIVATE_KEY_PATH: "./private-key.pem",
+    GITHUB_APP_PRIVATE_KEY_PATH: "./private-key.pem",
     GITHUB_WEBHOOK_SECRET: "super-secret-webhook-token",
+  };
+
+  const validServerEnv: Record<string, string> = {
+    ...validGitHubEnv,
     ADMIN_TOKEN: "super-secret-admin-token",
   };
+
+  it("validates GitHub App startup config without ADMIN_TOKEN and fails fast when missing", () => {
+    const cfg = loadGitHubAppEnvConfig(validGitHubEnv);
+    expect(cfg.GITHUB_APP_ID).toBe(12345);
+    expect(cfg.GITHUB_APP_PRIVATE_KEY_PATH).toBe("./private-key.pem");
+
+    expect(() =>
+      loadGitHubAppEnvConfig({
+        ...validGitHubEnv,
+        GITHUB_APP_PRIVATE_KEY_PATH: "",
+      }),
+    ).toThrowError(EnvConfigError);
+  });
 
   it("succeeds when all required server secrets and database settings are valid", () => {
     const config = loadServerEnvConfig(validServerEnv);

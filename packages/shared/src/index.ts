@@ -1,8 +1,10 @@
 export {
   EnvConfigError,
   loadBaseEnvConfig,
+  loadGitHubAppEnvConfig,
   loadServerEnvConfig,
   type BaseEnvConfig,
+  type GitHubAppEnvConfig,
   type ServerEnvConfig,
 } from "./env.js";
 export {
