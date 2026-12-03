@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { parseBenchmarkOutput, parsePerfBisectConfig } from "@perfbisect/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { GitService } from "../src/git/git-service.js";
+import { runBisectPipeline } from "../src/pipeline/bisect-pipeline.js";
 import { runComparePipeline } from "../src/pipeline/compare-pipeline.js";
 import { FakeRunner } from "../src/runner/fake-runner.js";
 
@@ -133,5 +134,45 @@ describe("reproducible demo repo", () => {
     });
     expect(res13.execution.benchmarks[0]?.headSamples).toHaveLength(20);
     expect(res13.report.overallVerdict).toBe("regression");
-  });
+
+    // Verify pr-multi branch has 8 commits from C1 with culprit at the 5th commit
+    const culpritMatch = /pr-multi culprit \(5\/8\):\s+([0-9a-f]{40})/i.exec(stdout);
+    const headMatch = /pr-multi head \(8\/8\):\s+([0-9a-f]{40})/i.exec(stdout);
+    const multiCulprit = culpritMatch?.[1];
+    const multiHead = headMatch?.[1];
+    expect(multiCulprit).toBeDefined();
+    expect(multiHead).toBeDefined();
+    if (!multiCulprit || !multiHead) return;
+
+    const multiCommits = await gitService.linearizeFirstParent(targetRepo, c1, multiHead);
+    expect(multiCommits).toHaveLength(8);
+    expect(multiCommits[4]).toBe(multiCulprit);
+
+    const multiRunner = new FakeRunner({
+      benchmarks: [
+        {
+          name: "sort_seeded_array",
+          unit: "ms",
+          baseMedian: 20,
+          direction: "lower_is_better",
+          noiseStd: 0.4,
+        },
+      ],
+      multipliersByCommit: Object.fromEntries<number>([
+        [c1, 1.0],
+        ...multiCommits.map((sha, idx): readonly [string, number] => [sha, idx >= 4 ? 1.3 : 1.0]),
+      ]),
+    });
+
+    const bisectRes = await runBisectPipeline({
+      repoPath: targetRepo,
+      goodSha: c1,
+      badSha: multiHead,
+      gitService,
+      runner: multiRunner,
+      maxExtraRounds: 0,
+    });
+    expect(bisectRes.status).toBe("culprit_found");
+    expect(bisectRes.culprit?.sha).toBe(multiCulprit);
+  }, 25_000);
 });

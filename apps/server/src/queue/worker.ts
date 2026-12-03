@@ -1,20 +1,26 @@
 import type { Kysely } from "kysely";
 import type { Logger } from "pino";
-import { updatePullRequestCommentAndCheck } from "../db/repository.js";
+import {
+  getStoredComparisonForCommits,
+  updatePullRequestCommentAndCheck,
+} from "../db/repository.js";
 import type { Database, JobRow } from "../db/schema.js";
 import type { GitService } from "../git/git-service.js";
 import {
   PERFBISECT_CHECK_NAME,
+  buildBisectCheckOutput,
   buildComparisonCheckOutput,
   buildFailureCheckOutput,
   resolveCheckConclusion,
 } from "../github/checks.js";
 import {
+  buildBisectOnlyCommentBody,
   buildComparisonCommentBody,
   buildFailureCommentBody,
   upsertPullRequestComment,
 } from "../github/comments.js";
 import type { GitHubClient } from "../github/types.js";
+import { runBisectPipeline } from "../pipeline/bisect-pipeline.js";
 import { runComparePipeline } from "../pipeline/compare-pipeline.js";
 import type { Runner } from "../runner/types.js";
 import type { JobQueue } from "./pg-queue.js";
@@ -33,6 +39,11 @@ export interface JobWorkerOptions {
   heartbeatIntervalMs?: number;
   drainTimeoutMs?: number;
   maxConcurrentPerInstall?: number;
+  autoBisect?: boolean;
+  maxBisectCommits?: number;
+  bisectMaxExtraRounds?: number;
+  bisectMaxProbes?: number;
+  bisectMaxDurationMs?: number;
   logger?: Logger;
 }
 
@@ -59,6 +70,11 @@ export class JobWorker {
   private readonly heartbeatIntervalMs: number;
   private readonly drainTimeoutMs: number;
   private readonly maxConcurrentPerInstall: number;
+  private readonly autoBisect: boolean;
+  private readonly maxBisectCommits: number | undefined;
+  private readonly bisectMaxExtraRounds: number | undefined;
+  private readonly bisectMaxProbes: number | undefined;
+  private readonly bisectMaxDurationMs: number | undefined;
   private readonly logger: Logger | undefined;
 
   private running = false;
@@ -81,6 +97,11 @@ export class JobWorker {
       options.heartbeatIntervalMs ?? Math.max(1000, Math.floor(this.leaseDurationMs / 3));
     this.drainTimeoutMs = options.drainTimeoutMs ?? 10_000;
     this.maxConcurrentPerInstall = options.maxConcurrentPerInstall ?? 2;
+    this.autoBisect = options.autoBisect ?? true;
+    this.maxBisectCommits = options.maxBisectCommits;
+    this.bisectMaxExtraRounds = options.bisectMaxExtraRounds;
+    this.bisectMaxProbes = options.bisectMaxProbes;
+    this.bisectMaxDurationMs = options.bisectMaxDurationMs;
     this.logger = options.logger;
   }
 
@@ -229,6 +250,7 @@ export class JobWorker {
     const jobMeta = {
       workerId: this.workerId,
       jobId: job.id,
+      jobType: job.job_type,
       repoFullName: job.payload.repoFullName,
       ...(ghPrNumber !== undefined ? { prNumber: ghPrNumber } : {}),
       baseSha: job.base_sha.slice(0, 7),
@@ -239,7 +261,7 @@ export class JobWorker {
     this.logger?.info(jobMeta, `worker started job ${job.id}`);
 
     try {
-      if (gh !== undefined) {
+      if (gh !== undefined && job.job_type === "compare") {
         if (checkRunId !== undefined) {
           await gh.client.updateCheckRun({
             owner: gh.owner,
@@ -282,6 +304,139 @@ export class JobWorker {
 
       const runnerType = job.payload.runnerType ?? "docker";
       const runner = this.runnerFactory(runnerType);
+
+      if (job.job_type === "bisect") {
+        const bisectResult = await runBisectPipeline({
+          repoPath: job.payload.repoPath,
+          repoFullName: job.payload.repoFullName,
+          goodSha: job.base_sha,
+          badSha: job.head_sha,
+          gitService: this.gitService,
+          runner,
+          assumeHeadRegressed: true,
+          ...(this.db !== undefined ? { db: this.db } : {}),
+          ...(job.repository_id !== null ? { repositoryId: job.repository_id } : {}),
+          ...(job.payload.pullRequestId !== undefined
+            ? { pullRequestId: job.payload.pullRequestId }
+            : {}),
+          jobId: job.id,
+          ...(job.payload.githubRepoId !== undefined
+            ? { githubRepoId: job.payload.githubRepoId }
+            : {}),
+          ...(ghInstallId !== undefined ? { installationId: ghInstallId } : {}),
+          ...(this.maxBisectCommits !== undefined ? { maxCommits: this.maxBisectCommits } : {}),
+          ...(this.bisectMaxExtraRounds !== undefined
+            ? { maxExtraRounds: this.bisectMaxExtraRounds }
+            : {}),
+          ...(this.bisectMaxProbes !== undefined ? { maxProbes: this.bisectMaxProbes } : {}),
+          ...(this.bisectMaxDurationMs !== undefined
+            ? { maxDurationMs: this.bisectMaxDurationMs }
+            : {}),
+        });
+
+        if (gh !== undefined) {
+          const storedComparison =
+            this.db !== undefined && job.repository_id !== null
+              ? await getStoredComparisonForCommits(this.db, {
+                  repositoryId: job.repository_id,
+                  baseSha: job.base_sha,
+                  headSha: job.head_sha,
+                })
+              : null;
+
+          if (checkRunId !== undefined) {
+            const conclusion =
+              storedComparison !== null
+                ? resolveCheckConclusion(storedComparison.report, storedComparison.failOnRegression)
+                : bisectResult.status === "culprit_found"
+                  ? "failure"
+                  : "neutral";
+            await gh.client.updateCheckRun({
+              owner: gh.owner,
+              repo: gh.repo,
+              installationId: gh.installationId,
+              checkRunId,
+              status: "completed",
+              conclusion,
+              output: buildBisectCheckOutput({
+                bisect: bisectResult,
+                ...(storedComparison !== null
+                  ? {
+                      report: storedComparison.report,
+                      failOnRegression: storedComparison.failOnRegression,
+                    }
+                  : {}),
+              }),
+            });
+            this.logger?.info(
+              { ...jobMeta, checkRunId, operation: "updated", status: "completed", conclusion },
+              "check run created/updated",
+            );
+          }
+
+          if (ghPrNumber !== undefined) {
+            const dashboardUrl = this.dashboardBaseUrl
+              ? `${this.dashboardBaseUrl}/repos/${job.payload.repoFullName}/prs/${ghPrNumber}`
+              : undefined;
+            const commitUrlBase = `https://github.com/${job.payload.repoFullName}`;
+            const commentBody =
+              storedComparison !== null
+                ? buildComparisonCommentBody({
+                    report: storedComparison.report,
+                    baseSha: job.base_sha,
+                    headSha: job.head_sha,
+                    fingerprint: storedComparison.fingerprint,
+                    samplesPerCommit: storedComparison.samplesPerCommit,
+                    warmupDiscarded: storedComparison.warmupDiscarded,
+                    ...(dashboardUrl !== undefined ? { dashboardUrl } : {}),
+                    bisect: bisectResult,
+                    commitUrlBase,
+                  })
+                : buildBisectOnlyCommentBody({
+                    bisect: bisectResult,
+                    ...(dashboardUrl !== undefined ? { dashboardUrl } : {}),
+                    commitUrlBase,
+                  });
+
+            const upserted = await upsertPullRequestComment(gh.client, {
+              owner: gh.owner,
+              repo: gh.repo,
+              prNumber: ghPrNumber,
+              installationId: gh.installationId,
+              body: commentBody,
+            });
+            this.logger?.info(
+              {
+                ...jobMeta,
+                commentId: upserted.commentId,
+                operation: upserted.updated ? "updated" : "created",
+              },
+              "comment created/updated",
+            );
+
+            if (this.db !== undefined && job.payload.pullRequestId !== undefined) {
+              await updatePullRequestCommentAndCheck(this.db, job.payload.pullRequestId, {
+                commentId: String(upserted.commentId),
+                ...(checkRunId !== undefined ? { lastCheckRunId: String(checkRunId) } : {}),
+              });
+            }
+          }
+        }
+
+        await this.queue.complete(job.id, this.workerId);
+        this.logger?.info(
+          {
+            ...jobMeta,
+            bisectStatus: bisectResult.status,
+            ...(bisectResult.culprit !== undefined
+              ? { culpritSha: bisectResult.culprit.sha.slice(0, 7) }
+              : {}),
+            probesUsed: bisectResult.probesUsed,
+          },
+          `worker finished job ${job.id} verdict ${bisectResult.status}`,
+        );
+        return;
+      }
 
       const result = await runComparePipeline({
         repoPath: job.payload.repoPath,
@@ -363,6 +518,43 @@ export class JobWorker {
         }
       }
 
+      if (this.autoBisect && result.report.overallVerdict === "regression") {
+        const commits = await this.gitService.linearizeFirstParent(
+          job.payload.repoPath,
+          result.baseSha,
+          result.headSha,
+        );
+        if (commits.length > 1) {
+          const enqueuedBisect = await this.queue.enqueue({
+            jobType: "bisect",
+            benchmarkScope: "bisect",
+            repoFullName: job.payload.repoFullName,
+            repositoryId: result.persisted?.repositoryId ?? job.repository_id,
+            installationId: ghInstallId ?? job.installation_id,
+            prNumber: ghPrNumber ?? job.pr_number,
+            checkRunId: checkRunId !== undefined ? String(checkRunId) : job.check_run_id,
+            baseSha: result.baseSha,
+            headSha: result.headSha,
+            payload: {
+              ...job.payload,
+              baseSha: result.baseSha,
+              headSha: result.headSha,
+              ...(checkRunId !== undefined ? { checkRunId } : {}),
+            },
+          });
+          if (enqueuedBisect.created) {
+            this.logger?.info(
+              {
+                ...jobMeta,
+                bisectJobId: enqueuedBisect.job.id,
+                commitCount: commits.length,
+              },
+              `enqueued job ${enqueuedBisect.job.id}`,
+            );
+          }
+        }
+      }
+
       await this.queue.complete(job.id, this.workerId);
       this.logger?.info(
         { ...jobMeta, verdict: result.report.overallVerdict },
@@ -371,7 +563,7 @@ export class JobWorker {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
 
-      if (gh !== undefined) {
+      if (gh !== undefined && job.job_type === "compare") {
         try {
           if (checkRunId !== undefined) {
             await gh.client.updateCheckRun({

@@ -84,7 +84,8 @@ export class PgJobQueue implements JobQueue {
   }
 
   public async enqueue(input: EnqueueJobInput): Promise<EnqueueResult> {
-    const benchmarkScope = input.benchmarkScope ?? "all";
+    const jobType: JobType = input.jobType ?? "compare";
+    const benchmarkScope = input.benchmarkScope ?? (jobType === "bisect" ? "bisect" : "all");
     const idempotencyKey = buildJobIdempotencyKey({
       repo: input.repoFullName,
       baseSha: input.baseSha,
@@ -92,7 +93,6 @@ export class PgJobQueue implements JobQueue {
       benchmark: benchmarkScope,
     });
     const maxAttempts = input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
-    const jobType: JobType = input.jobType ?? "compare";
 
     const inserted = await this.pool.query<JobRow>(
       `INSERT INTO jobs (

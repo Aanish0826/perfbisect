@@ -77,6 +77,14 @@ describe("CLI argument parsing", () => {
       headSha: "def",
       runner: "local",
     });
+
+    expect(parseCliArgs(["bisect", "./repo", "good1", "bad2", "--runner", "fake"])).toEqual({
+      command: "bisect",
+      repoPath: "./repo",
+      goodSha: "good1",
+      badSha: "bad2",
+      runner: "fake",
+    });
   });
 
   it("rejects invalid commands, flags, or missing arguments", () => {
@@ -143,4 +151,73 @@ describe("perfbisect compare CLI", () => {
     expect(code).toBe(2);
     expect(err[0]).toContain("Usage:");
   });
+});
+
+describe("perfbisect bisect CLI", () => {
+  it("exits 1 and prints culprit table when regression culprit is found, and exits 0 when no regression", async () => {
+    const repoDir = await makeTempDir("pb-cli-bisect-");
+    await git(repoDir, "init", "-b", "main");
+    await git(repoDir, "config", "user.email", "test@perfbisect.local");
+    await git(repoDir, "config", "user.name", "PerfBisect Test");
+    await writeFile(
+      path.join(repoDir, "perfbisect.yml"),
+      "run: node bench.js\nsamples: 12\nwarmup: 0\nthreshold_pct: 5\nalpha: 0.01\n",
+      "utf8",
+    );
+    await git(repoDir, "add", ".");
+    await git(repoDir, "commit", "-m", "base commit");
+    const baseSha = await git(repoDir, "rev-parse", "HEAD");
+
+    const commits: string[] = [];
+    for (let i = 1; i <= 4; i++) {
+      await git(repoDir, "commit", "--allow-empty", "-m", `pr commit ${i}`);
+      commits.push(await git(repoDir, "rev-parse", "HEAD"));
+    }
+    const headSha = commits[3] ?? baseSha;
+    const culpritSha = commits[2] ?? baseSha;
+
+    const outReg: string[] = [];
+    const errReg: string[] = [];
+    const codeReg = await runCli(["bisect", repoDir, baseSha, headSha, "--runner", "fake"], {
+      env: {},
+      runnerFactory: () =>
+        new FakeRunner({
+          multipliersByCommit: {
+            [baseSha]: 1.0,
+            [commits[0] ?? ""]: 1.0,
+            [commits[1] ?? ""]: 1.0,
+            [culpritSha]: 1.3,
+            [headSha]: 1.3,
+          },
+        }),
+      stdout: (line) => outReg.push(line),
+      stderr: (line) => errReg.push(line),
+    });
+
+    expect(errReg).toEqual([]);
+    expect(codeReg).toBe(1);
+    const renderedReg = outReg.join("\n");
+    expect(renderedReg).toContain("PerfBisect Bisect:");
+    expect(renderedReg).toContain(`Likely Culprit: ${culpritSha}`);
+    expect(renderedReg).toContain("Median trend:");
+
+    const outOk: string[] = [];
+    const errOk: string[] = [];
+    const codeOk = await runCli(["bisect", repoDir, baseSha, headSha, "--runner", "fake"], {
+      env: {},
+      runnerFactory: () =>
+        new FakeRunner({
+          multipliersByCommit: Object.fromEntries<number>([
+            [baseSha, 1.0],
+            ...commits.map((c): readonly [string, number] => [c, 1.0]),
+          ]),
+        }),
+      stdout: (line) => outOk.push(line),
+      stderr: (line) => errOk.push(line),
+    });
+
+    expect(errOk).toEqual([]);
+    expect(codeOk).toBe(0);
+    expect(outOk.join("\n")).toContain("NO REGRESSION");
+  }, 15_000);
 });

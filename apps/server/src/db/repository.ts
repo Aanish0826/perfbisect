@@ -1,9 +1,15 @@
 import { createHash } from "node:crypto";
 import type { EnvironmentFingerprint, PerfBisectConfig } from "@perfbisect/shared";
 import type { BenchmarkVerdict, ComparisonReport, Verdict } from "@perfbisect/stats";
-import type { Kysely } from "kysely";
+import { type Kysely, sql } from "kysely";
 import type { BenchmarkSeries } from "../pipeline/interleaved-executor.js";
-import type { Database } from "./schema.js";
+import type {
+  BisectRunProbeRow,
+  BisectRunRow,
+  BisectStatus,
+  Database,
+  StoredBenchmarkSeries,
+} from "./schema.js";
 
 export interface CommitMetadataInput {
   sha: string;
@@ -468,4 +474,304 @@ export async function getStoredComparisonForCommits(
     samplesPerCommit: runRow.config_snapshot.samples,
     warmupDiscarded: runRow.config_snapshot.warmup,
   };
+}
+
+export async function ensureRepositoryRecord(
+  db: Kysely<Database>,
+  params: {
+    repoFullName: string;
+    githubRepoId?: string;
+    installationId?: string;
+  },
+): Promise<string> {
+  const { owner, name } = splitRepoFullName(params.repoFullName);
+  const row = await db
+    .insertInto("repositories")
+    .values({
+      owner,
+      name,
+      full_name: params.repoFullName,
+      github_repo_id: params.githubRepoId ?? null,
+      installation_id: params.installationId ?? null,
+      updated_at: new Date(),
+    })
+    .onConflict((oc) =>
+      oc.column("full_name").doUpdateSet({
+        updated_at: new Date(),
+      }),
+    )
+    .returning("id")
+    .executeTakeFirstOrThrow();
+  return row.id;
+}
+
+export interface MemoizedBisectProbeRecord {
+  repositoryId: string;
+  baseSha: string;
+  candidateSha: string;
+  verdict: Verdict;
+  extraRoundsCollected: number;
+  samplesPerCommit: number;
+  report: ComparisonReport;
+  series: StoredBenchmarkSeries[];
+}
+
+export async function getMemoizedBisectProbe(
+  db: Kysely<Database>,
+  params: { repositoryId: string; baseSha: string; candidateSha: string },
+): Promise<MemoizedBisectProbeRecord | null> {
+  const row = await db
+    .selectFrom("bisect_probes")
+    .selectAll()
+    .where("repository_id", "=", params.repositoryId)
+    .where("base_sha", "=", params.baseSha)
+    .where("candidate_sha", "=", params.candidateSha)
+    .executeTakeFirst();
+
+  if (row === undefined) {
+    return null;
+  }
+
+  return {
+    repositoryId: row.repository_id,
+    baseSha: row.base_sha,
+    candidateSha: row.candidate_sha,
+    verdict: row.verdict,
+    extraRoundsCollected: row.extra_rounds_collected,
+    samplesPerCommit: row.samples_per_commit,
+    report: row.report,
+    series: row.series,
+  };
+}
+
+export async function saveMemoizedBisectProbe(
+  db: Kysely<Database>,
+  input: MemoizedBisectProbeRecord,
+): Promise<void> {
+  const primary =
+    input.report.benchmarks.find((b) => b.verdict === "regression") ?? input.report.benchmarks[0];
+
+  await db
+    .insertInto("bisect_probes")
+    .values({
+      repository_id: input.repositoryId,
+      base_sha: input.baseSha,
+      candidate_sha: input.candidateSha,
+      verdict: input.verdict,
+      extra_rounds_collected: input.extraRoundsCollected,
+      samples_per_commit: input.samplesPerCommit,
+      primary_benchmark: primary?.name ?? "default",
+      primary_unit: primary?.unit ?? "ms",
+      base_median: primary?.effect.baseMedian ?? 0,
+      head_median: primary?.effect.headMedian ?? 0,
+      change_pct: primary?.effect.changePct ?? 0,
+      ci_lower_pct: primary?.effect.ciLowerPct ?? 0,
+      ci_upper_pct: primary?.effect.ciUpperPct ?? 0,
+      adjusted_p_value: primary?.adjustedPValue ?? 1,
+      report: sql<ComparisonReport>`${JSON.stringify(input.report)}::jsonb`,
+      series: sql<StoredBenchmarkSeries[]>`${JSON.stringify(input.series)}::jsonb`,
+      updated_at: new Date(),
+    })
+    .onConflict((oc) =>
+      oc.columns(["repository_id", "base_sha", "candidate_sha"]).doUpdateSet({
+        verdict: input.verdict,
+        extra_rounds_collected: input.extraRoundsCollected,
+        samples_per_commit: input.samplesPerCommit,
+        primary_benchmark: primary?.name ?? "default",
+        primary_unit: primary?.unit ?? "ms",
+        base_median: primary?.effect.baseMedian ?? 0,
+        head_median: primary?.effect.headMedian ?? 0,
+        change_pct: primary?.effect.changePct ?? 0,
+        ci_lower_pct: primary?.effect.ciLowerPct ?? 0,
+        ci_upper_pct: primary?.effect.ciUpperPct ?? 0,
+        adjusted_p_value: primary?.adjustedPValue ?? 1,
+        report: sql<ComparisonReport>`${JSON.stringify(input.report)}::jsonb`,
+        series: sql<StoredBenchmarkSeries[]>`${JSON.stringify(input.series)}::jsonb`,
+        updated_at: new Date(),
+      }),
+    )
+    .execute();
+}
+
+export interface PersistBisectProbeEntry {
+  probeOrder: number;
+  commitIndex: number;
+  candidateSha: string;
+  authorName?: string;
+  message?: string;
+  benchmarkName: string;
+  unit: string;
+  baseMedian: number;
+  candidateMedian: number;
+  changePct: number;
+  ciLowerPct: number;
+  ciUpperPct: number;
+  adjustedPValue: number;
+  verdict: Verdict;
+  borderline: boolean;
+  extraRounds: number;
+  fromCache: boolean;
+}
+
+export interface PersistBisectRunInput {
+  repoFullName: string;
+  githubRepoId?: string;
+  installationId?: string;
+  pullRequestId?: string;
+  jobId?: string;
+  baseSha: string;
+  headSha: string;
+  status: BisectStatus;
+  inconclusiveReason?: string;
+  totalCommitsInRange: number;
+  bisectedCommitsCount: number;
+  truncatedToNewest: boolean;
+  probesUsed: number;
+  probeBudget: number;
+  culprit?: {
+    sha: string;
+    authorName?: string;
+    authorEmail?: string;
+    message?: string;
+    committedAt?: Date;
+    benchmarkName: string;
+    unit: string;
+    baseMedian: number;
+    headMedian: number;
+    changePct: number;
+    ciLowerPct: number;
+    ciUpperPct: number;
+    adjustedPValue: number;
+  };
+  confidenceNote: string;
+  probes: readonly PersistBisectProbeEntry[];
+}
+
+/**
+ * Persists a completed bisect run and its ordered per-commit probe table atomically.
+ */
+export async function persistBisectResult(
+  db: Kysely<Database>,
+  input: PersistBisectRunInput,
+): Promise<{ bisectRunId: string; repositoryId: string }> {
+  const { owner, name } = splitRepoFullName(input.repoFullName);
+
+  return await db.transaction().execute(async (trx) => {
+    const repoRow = await trx
+      .insertInto("repositories")
+      .values({
+        owner,
+        name,
+        full_name: input.repoFullName,
+        github_repo_id: input.githubRepoId ?? null,
+        installation_id: input.installationId ?? null,
+        updated_at: new Date(),
+      })
+      .onConflict((oc) =>
+        oc.column("full_name").doUpdateSet({
+          updated_at: new Date(),
+        }),
+      )
+      .returning("id")
+      .executeTakeFirstOrThrow();
+
+    const runRow = await trx
+      .insertInto("bisect_runs")
+      .values({
+        repository_id: repoRow.id,
+        pull_request_id: input.pullRequestId ?? null,
+        job_id: input.jobId ?? null,
+        base_sha: input.baseSha,
+        head_sha: input.headSha,
+        status: input.status,
+        inconclusive_reason: input.inconclusiveReason ?? null,
+        total_commits_in_range: input.totalCommitsInRange,
+        bisected_commits_count: input.bisectedCommitsCount,
+        truncated_to_newest: input.truncatedToNewest,
+        probes_used: input.probesUsed,
+        probe_budget: input.probeBudget,
+        culprit_sha: input.culprit?.sha ?? null,
+        culprit_author_name: input.culprit?.authorName ?? null,
+        culprit_author_email: input.culprit?.authorEmail ?? null,
+        culprit_message: input.culprit?.message ?? null,
+        culprit_committed_at: input.culprit?.committedAt ?? null,
+        culprit_benchmark_name: input.culprit?.benchmarkName ?? null,
+        culprit_unit: input.culprit?.unit ?? null,
+        culprit_base_median: input.culprit?.baseMedian ?? null,
+        culprit_head_median: input.culprit?.headMedian ?? null,
+        culprit_change_pct: input.culprit?.changePct ?? null,
+        culprit_ci_lower_pct: input.culprit?.ciLowerPct ?? null,
+        culprit_ci_upper_pct: input.culprit?.ciUpperPct ?? null,
+        culprit_adjusted_p_value: input.culprit?.adjustedPValue ?? null,
+        confidence_note: input.confidenceNote,
+        updated_at: new Date(),
+      })
+      .returning("id")
+      .executeTakeFirstOrThrow();
+
+    if (input.probes.length > 0) {
+      await trx
+        .insertInto("bisect_run_probes")
+        .values(
+          input.probes.map((p) => ({
+            bisect_run_id: runRow.id,
+            probe_order: p.probeOrder,
+            commit_index: p.commitIndex,
+            candidate_sha: p.candidateSha,
+            commit_author_name: p.authorName ?? null,
+            commit_message: p.message ?? null,
+            benchmark_name: p.benchmarkName,
+            unit: p.unit,
+            base_median: p.baseMedian,
+            candidate_median: p.candidateMedian,
+            change_pct: p.changePct,
+            ci_lower_pct: p.ciLowerPct,
+            ci_upper_pct: p.ciUpperPct,
+            adjusted_p_value: p.adjustedPValue,
+            verdict: p.verdict,
+            borderline: p.borderline,
+            extra_rounds: p.extraRounds,
+            from_cache: p.fromCache,
+          })),
+        )
+        .execute();
+    }
+
+    return {
+      bisectRunId: runRow.id,
+      repositoryId: repoRow.id,
+    };
+  });
+}
+
+export async function getLatestBisectRunForCommits(
+  db: Kysely<Database>,
+  params: { repositoryId: string; baseSha: string; headSha: string },
+): Promise<{
+  run: BisectRunRow;
+  probes: BisectRunProbeRow[];
+} | null> {
+  const run = await db
+    .selectFrom("bisect_runs")
+    .selectAll()
+    .where("repository_id", "=", params.repositoryId)
+    .where("base_sha", "=", params.baseSha)
+    .where("head_sha", "=", params.headSha)
+    .orderBy("created_at", "desc")
+    .orderBy("id", "desc")
+    .limit(1)
+    .executeTakeFirst();
+
+  if (run === undefined) {
+    return null;
+  }
+
+  const probes = await db
+    .selectFrom("bisect_run_probes")
+    .selectAll()
+    .where("bisect_run_id", "=", run.id)
+    .orderBy("probe_order", "asc")
+    .execute();
+
+  return { run, probes };
 }

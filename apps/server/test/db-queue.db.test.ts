@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createDbConnection, type DbConnection } from "../src/db/client.js";
 import { runMigrations } from "../src/db/migrate.js";
+import { getLatestBisectRunForCommits, getMemoizedBisectProbe } from "../src/db/repository.js";
 import {
   assertCurrentDatabaseIsTest,
   prepareTestDatabase,
@@ -13,6 +14,7 @@ import {
   truncateTestTables,
 } from "../src/db/test-database.js";
 import { GitService } from "../src/git/git-service.js";
+import { runBisectPipeline } from "../src/pipeline/bisect-pipeline.js";
 import { PgJobQueue } from "../src/queue/pg-queue.js";
 import { JobWorker } from "../src/queue/worker.js";
 import { FakeRunner } from "../src/runner/fake-runner.js";
@@ -302,5 +304,115 @@ describe("Postgres database & job queue integration tests (requires DATABASE_URL
     expect(sampleRows).toHaveLength(2);
     expect(sampleRows[0]?.samples).toHaveLength(12);
     expect(sampleRows[1]?.samples).toHaveLength(12);
+  });
+
+  it("enqueues bisect after multi-commit compare regression, persists results, and memoizes probes in Postgres", async () => {
+    const repoDir = await makeTempDir("pb-db-bisect-");
+    await git(repoDir, "init", "-b", "main");
+    await git(repoDir, "config", "user.email", "test@perfbisect.local");
+    await git(repoDir, "config", "user.name", "PerfBisect Test");
+    await writeFile(
+      path.join(repoDir, "perfbisect.yml"),
+      "run: node bench.js\nsamples: 12\nwarmup: 0\nthreshold_pct: 5\nalpha: 0.01\nfail_on_regression: true\n",
+      "utf8",
+    );
+    await git(repoDir, "add", ".");
+    await git(repoDir, "commit", "-m", "base");
+    const baseSha = await git(repoDir, "rev-parse", "HEAD");
+
+    const prCommits: string[] = [];
+    for (let i = 1; i <= 4; i++) {
+      await git(repoDir, "commit", "--allow-empty", "-m", `step ${i}`);
+      prCommits.push(await git(repoDir, "rev-parse", "HEAD"));
+    }
+    const headSha = prCommits[3] ?? baseSha;
+    const culpritSha = prCommits[2] ?? baseSha;
+
+    const { job: compareJob } = await queue.enqueue({
+      repoFullName: "acme/bisect-db-e2e",
+      baseSha,
+      headSha,
+      prNumber: 9,
+      payload: {
+        repoPath: repoDir,
+        repoFullName: "acme/bisect-db-e2e",
+        baseSha,
+        headSha,
+        pullNumber: 9,
+        runnerType: "fake",
+      },
+    });
+
+    const multipliers: Record<string, number> = { [baseSha]: 1.0 };
+    prCommits.forEach((sha, idx) => {
+      multipliers[sha] = idx >= 2 ? 1.3 : 1.0;
+    });
+
+    const worker = new JobWorker({
+      queue,
+      db: conn.db,
+      gitService: new GitService(),
+      runnerFactory: () => new FakeRunner({ multipliersByCommit: multipliers }),
+      workerId: "worker-db-bisect",
+    });
+
+    // 1. Compare runs and automatically enqueues a bisect job
+    expect(await worker.runOnce()).toBe(true);
+    expect((await queue.getById(compareJob.id))?.status).toBe("completed");
+
+    const queuedBisect = await queue.findByIdempotencyKey({
+      repoFullName: "acme/bisect-db-e2e",
+      baseSha,
+      headSha,
+      benchmarkScope: "bisect",
+    });
+    expect(queuedBisect?.job_type).toBe("bisect");
+    expect(queuedBisect?.status).toBe("queued");
+
+    // 2. Worker executes bisect job, writes bisect_runs, bisect_run_probes, and bisect_probes
+    expect(await worker.runOnce()).toBe(true);
+    if (queuedBisect === null) return;
+    expect((await queue.getById(queuedBisect.id))?.status).toBe("completed");
+
+    const repoRow = await conn.db
+      .selectFrom("repositories")
+      .select("id")
+      .where("full_name", "=", "acme/bisect-db-e2e")
+      .executeTakeFirstOrThrow();
+
+    const storedRun = await getLatestBisectRunForCommits(conn.db, {
+      repositoryId: repoRow.id,
+      baseSha,
+      headSha,
+    });
+    expect(storedRun?.run.status).toBe("culprit_found");
+    expect(storedRun?.run.culprit_sha).toBe(culpritSha);
+    expect((storedRun?.probes.length ?? 0) > 0).toBe(true);
+
+    const cachedProbe = await getMemoizedBisectProbe(conn.db, {
+      repositoryId: repoRow.id,
+      baseSha,
+      candidateSha: culpritSha,
+    });
+    expect(cachedProbe?.verdict).toBe("regression");
+
+    // 3. Re-running bisect against Postgres reuses memoized probes with zero runner executions
+    const recheckRunner = new FakeRunner({ multipliersByCommit: multipliers });
+    const recheck = await runBisectPipeline({
+      repoPath: repoDir,
+      repoFullName: "acme/bisect-db-e2e",
+      goodSha: baseSha,
+      badSha: headSha,
+      gitService: new GitService(),
+      runner: recheckRunner,
+      db: conn.db,
+      repositoryId: repoRow.id,
+      maxExtraRounds: 0,
+    });
+    expect(recheck.status).toBe("culprit_found");
+    expect(recheck.culprit?.sha).toBe(culpritSha);
+    expect(recheck.probesUsed).toBe(0);
+    expect(recheck.cachedProbeHits).toBeGreaterThan(0);
+    expect(recheckRunner.calls).toHaveLength(0);
   });
 });

@@ -1,3 +1,4 @@
+export { clopperPearsonInterval, type ClopperPearsonInterval } from "./clopper-pearson.js";
 export { computeMedianRatioEffect, median } from "./effect.js";
 export { holmBonferroni } from "./holm.js";
 export { mannWhitneyU } from "./mann-whitney.js";

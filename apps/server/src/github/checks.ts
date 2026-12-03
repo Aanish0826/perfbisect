@@ -1,4 +1,5 @@
 import type { ComparisonReport } from "@perfbisect/stats";
+import type { BisectPipelineResult } from "../pipeline/bisect-pipeline.js";
 import type { CheckRunConclusion, CheckRunOutput } from "./types.js";
 
 export const PERFBISECT_CHECK_NAME = "PerfBisect";
@@ -85,5 +86,75 @@ export function buildForkApprovalCheckOutput(headSha: string): CheckRunOutput {
   return {
     title: "Waiting for maintainer approval (perfbisect:run)",
     summary: `Commit \`${headSha.slice(0, 7)}\` is from a fork PR. A maintainer with write access must apply the \`perfbisect:run\` label before benchmarks will execute.`,
+  };
+}
+
+export function formatBisectProbesMarkdownTable(bisect: BisectPipelineResult): string {
+  const header =
+    "| Commit | Message | Benchmark | Base Median | Candidate Median | Change | 95% CI | Adj. p | Verdict |\n" +
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |";
+  const rows = bisect.orderedProbesByCommitIndex.map((p) => {
+    const safeMsg = (p.message ?? "").replace(/\|/g, "\\|").slice(0, 48);
+    const cacheTag = p.fromCache ? " (cached)" : p.extraRounds > 0 ? ` (+${p.extraRounds}r)` : "";
+    return `| \`${p.candidateSha.slice(0, 7)}\`${cacheTag} | ${safeMsg} | \`${p.benchmarkName}\` | ${p.baseMedian.toFixed(3)} ${p.unit} | ${p.candidateMedian.toFixed(3)} ${p.unit} | ${formatSignedPct(p.changePct)} | [${formatSignedPct(p.ciLowerPct)}, ${formatSignedPct(p.ciUpperPct)}] | ${formatPValue(p.adjustedPValue)} | \`${p.verdict}\` |`;
+  });
+  return [header, ...rows].join("\n");
+}
+
+export function buildBisectCheckOutput(params: {
+  bisect: BisectPipelineResult;
+  report?: ComparisonReport;
+  failOnRegression?: boolean;
+}): CheckRunOutput {
+  const { bisect, report, failOnRegression = false } = params;
+
+  const bisectSummaryLines: string[] = [];
+  let title = "Auto-bisect completed";
+
+  if (bisect.status === "culprit_found" && bisect.culprit !== undefined) {
+    const c = bisect.culprit;
+    title = `Performance regression culprit: ${c.sha.slice(0, 7)}`;
+    bisectSummaryLines.push(
+      `### Likely Culprit: \`${c.sha.slice(0, 7)}\``,
+      `- **Message**: ${c.message ?? "(no message)"}`,
+      `- **Author**: ${c.authorName ?? "unknown"}`,
+      `- **Effect**: ${formatSignedPct(c.changePct)} ([${formatSignedPct(c.ciLowerPct)}, ${formatSignedPct(c.ciUpperPct)}]), adj. p = ${formatPValue(c.adjustedPValue)} on \`${c.benchmarkName}\``,
+      `- **Probes**: ${bisect.probesUsed}/${bisect.probeBudget} fresh (${bisect.cachedProbeHits} cached)`,
+    );
+  } else if (bisect.status === "no_regression") {
+    title = "Auto-bisect: no regression reproduced";
+    bisectSummaryLines.push(
+      `No regression was reproduced on \`${bisect.headSha.slice(0, 7)}\` vs \`${bisect.baseSha.slice(0, 7)}\`.`,
+    );
+  } else {
+    title = "Auto-bisect inconclusive (no single culprit identified)";
+    bisectSummaryLines.push(
+      `### Bisect Inconclusive`,
+      bisect.inconclusiveReason ??
+        "No single culprit commit could be isolated within the probe budget.",
+    );
+  }
+
+  if (bisect.orderedProbesByCommitIndex.length > 0) {
+    bisectSummaryLines.push("", formatBisectProbesMarkdownTable(bisect));
+  }
+  bisectSummaryLines.push("", `> ${bisect.confidenceNote}`);
+
+  if (report !== undefined) {
+    const compareOut = buildComparisonCheckOutput({
+      report,
+      baseSha: bisect.baseSha,
+      headSha: bisect.headSha,
+      failOnRegression,
+    });
+    return {
+      title: bisect.status === "culprit_found" ? title : `${compareOut.title} — ${title}`,
+      summary: [compareOut.summary, "", ...bisectSummaryLines].join("\n"),
+    };
+  }
+
+  return {
+    title,
+    summary: bisectSummaryLines.join("\n"),
   };
 }

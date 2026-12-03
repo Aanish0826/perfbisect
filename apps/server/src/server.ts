@@ -66,6 +66,9 @@ export async function startServer(): Promise<void> {
     githubClient,
     dashboardBaseUrl: env.DASHBOARD_BASE_URL,
     maxConcurrentPerInstall: env.MAX_CONCURRENT_JOBS_PER_INSTALL,
+    maxBisectCommits: env.MAX_BISECT_COMMITS,
+    bisectMaxExtraRounds: env.BISECT_MAX_EXTRA_ROUNDS,
+    ...(env.BISECT_MAX_PROBES !== undefined ? { bisectMaxProbes: env.BISECT_MAX_PROBES } : {}),
     logger,
   });
 

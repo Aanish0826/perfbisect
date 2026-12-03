@@ -16,6 +16,10 @@ export interface InterleavedExecutorOptions {
   /** Maximum paired rounds allowed to fail before aborting (default 0). */
   maxFailedRounds?: number;
   runIdPrefix?: string;
+  /** Optional internal override used when collecting adaptive extra rounds during bisect. */
+  samplesOverride?: number;
+  /** Optional internal override for warmup rounds on follow-up batches. */
+  warmupOverride?: number;
 }
 
 export interface BenchmarkSeries {
@@ -125,7 +129,13 @@ export async function executeInterleavedComparison(params: {
     assertFingerprintsCompatible(baseEnv.fingerprint, headEnv.fingerprint);
 
     const accumulators = new Map<string, BenchmarkAccumulator>();
-    const totalRounds = config.warmup + config.samples;
+    const warmupRounds = Math.max(0, options.warmupOverride ?? config.warmup);
+    const targetSamples = Math.max(1, options.samplesOverride ?? config.samples);
+    const totalRounds = warmupRounds + targetSamples;
+    const minRequiredSamples =
+      options.samplesOverride !== undefined
+        ? Math.min(MIN_CONFIG_SAMPLES, targetSamples)
+        : MIN_CONFIG_SAMPLES;
     let failedRounds = 0;
 
     for (let round = 0; round < totalRounds; round++) {
@@ -140,7 +150,7 @@ export async function executeInterleavedComparison(params: {
         const baseRes = await runner.run(baseEnv, roundOpts);
         const headRes = await runner.run(headEnv, roundOpts);
 
-        if (round < config.warmup) {
+        if (round < warmupRounds) {
           continue;
         }
 
@@ -211,11 +221,11 @@ export async function executeInterleavedComparison(params: {
 
     for (const bench of benchmarks) {
       if (
-        bench.baseSamples.length < MIN_CONFIG_SAMPLES ||
-        bench.headSamples.length < MIN_CONFIG_SAMPLES
+        bench.baseSamples.length < minRequiredSamples ||
+        bench.headSamples.length < minRequiredSamples
       ) {
         throw new PartialExecutionError(
-          `Benchmark "${bench.name}" collected too few valid samples (base=${bench.baseSamples.length}, head=${bench.headSamples.length}, minimum=${MIN_CONFIG_SAMPLES})`,
+          `Benchmark "${bench.name}" collected too few valid samples (base=${bench.baseSamples.length}, head=${bench.headSamples.length}, minimum=${minRequiredSamples})`,
           failedRounds,
         );
       }
@@ -226,7 +236,7 @@ export async function executeInterleavedComparison(params: {
       fingerprint: baseEnv.fingerprint,
       benchmarks,
       roundsExecuted: totalRounds,
-      warmupDiscarded: config.warmup,
+      warmupDiscarded: warmupRounds,
       failedRounds,
     };
   } finally {

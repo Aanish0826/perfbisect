@@ -103,3 +103,5 @@ npm run dev:smee
 - [Statistical Engine Simulation Report](docs/stats.md) — measured synthetic FPR, CV power sweep, SciPy reference verification, and normal-approximation caveats.
 - [PostgreSQL Schema & Job Queue](docs/queue.md) — schema, `FOR UPDATE SKIP LOCKED` claiming, lease recovery, and failure modes.
 - [GitHub App Setup & Security Model](docs/github-app.md) — permissions, events, `.env` secrets, `smee.io` local forwarding, fork gating, and container isolation.
+- [Statistical Auto-Bisect](docs/bisect.md) — binary search over first-parent commits, borderline extra sampling, probe memoization, budgets, and inconclusive failure modes.
+- [Evaluation Harness](docs/evaluation.md) — resumable A/A FPR, calibrated recall curve, noise CV, and bisect accuracy evaluation (`apps/eval`).

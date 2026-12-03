@@ -1,6 +1,7 @@
 import type { EnvironmentFingerprint } from "@perfbisect/shared";
 import type { ComparisonReport } from "@perfbisect/stats";
-import { formatResultsMarkdownTable } from "./checks.js";
+import type { BisectPipelineResult } from "../pipeline/bisect-pipeline.js";
+import { formatBisectProbesMarkdownTable, formatResultsMarkdownTable } from "./checks.js";
 import type { GitHubClient } from "./types.js";
 
 export const PERFBISECT_COMMENT_MARKER = "<!-- perfbisect:v1 -->";
@@ -13,6 +14,91 @@ function formatFingerprintSummary(fp: EnvironmentFingerprint): string {
   return `\`${fp.runnerType}\` (${fp.os}/${fp.arch}, ${fp.cpuCores} cores, \`${fp.cpuModel}\`${imagePart}, ${limits})`;
 }
 
+const SPARKLINE_BLOCKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
+
+/** Renders a Unicode block sparkline for an ordered sequence of numeric medians (no external service). */
+export function renderMedianSparkline(medians: readonly number[]): string {
+  if (medians.length === 0) return "";
+  const min = Math.min(...medians);
+  const max = Math.max(...medians);
+  const span = max - min;
+  return medians
+    .map((val) => {
+      if (span <= 0) return SPARKLINE_BLOCKS[3];
+      const idx = Math.min(
+        SPARKLINE_BLOCKS.length - 1,
+        Math.max(0, Math.round(((val - min) / span) * (SPARKLINE_BLOCKS.length - 1))),
+      );
+      return SPARKLINE_BLOCKS[idx] ?? SPARKLINE_BLOCKS[0];
+    })
+    .join("");
+}
+
+function formatCommitLink(sha: string, commitUrlBase?: string): string {
+  const shortSha = sha.slice(0, 7);
+  if (commitUrlBase) {
+    return `[\`${shortSha}\`](${commitUrlBase.replace(/\/$/, "")}/commit/${sha})`;
+  }
+  return `\`${shortSha}\``;
+}
+
+export function buildBisectMarkdownSection(params: {
+  bisect: BisectPipelineResult;
+  commitUrlBase?: string;
+}): string {
+  const { bisect, commitUrlBase } = params;
+  const lines: string[] = [];
+
+  if (bisect.status === "culprit_found" && bisect.culprit !== undefined) {
+    const c = bisect.culprit;
+    const sign = c.changePct >= 0 ? "+" : "";
+    const ciLoSign = c.ciLowerPct >= 0 ? "+" : "";
+    const ciHiSign = c.ciUpperPct >= 0 ? "+" : "";
+    const authorText = c.authorEmail
+      ? `${c.authorName ?? "unknown"} <${c.authorEmail}>`
+      : (c.authorName ?? "unknown");
+
+    lines.push(
+      "#### Likely Culprit",
+      "",
+      `- **Commit**: ${formatCommitLink(c.sha, commitUrlBase)} — ${c.message ?? "(no message)"}`,
+      `- **Author**: ${authorText}`,
+      `- **Effect size**: \`${c.benchmarkName}\` ${c.baseMedian.toFixed(3)} → ${c.headMedian.toFixed(3)} ${c.unit} (${sign}${c.changePct.toFixed(2)}%, 95% CI [${ciLoSign}${c.ciLowerPct.toFixed(2)}%, ${ciHiSign}${c.ciUpperPct.toFixed(2)}%])`,
+      `- **Probes**: ${bisect.probesUsed} fresh probe(s) of ${bisect.probeBudget} budget (${bisect.cachedProbeHits} cached hit(s)) across ${bisect.bisectedCommits.length} commit(s)`,
+    );
+  } else if (bisect.status === "no_regression") {
+    lines.push(
+      "#### Auto-Bisect: No Regression Reproduced",
+      "",
+      `Re-probing \`${bisect.headSha.slice(0, 7)}\` against \`${bisect.baseSha.slice(0, 7)}\` did not confirm a regression (${bisect.probesUsed} fresh probe(s)).`,
+    );
+  } else {
+    lines.push(
+      "#### Auto-Bisect: Inconclusive",
+      "",
+      `No single culprit commit could be named with statistical confidence: ${bisect.inconclusiveReason ?? "inconclusive result"}.`,
+      `- **Probes**: ${bisect.probesUsed} fresh probe(s) of ${bisect.probeBudget} budget (${bisect.cachedProbeHits} cached hit(s))`,
+    );
+  }
+
+  if (bisect.truncatedToNewest) {
+    lines.push(
+      `- **Commit window**: Range contained ${bisect.totalCommitsInRange} commits; bisected only the newest ${bisect.bisectedCommits.length}.`,
+    );
+  }
+
+  if (bisect.orderedProbesByCommitIndex.length > 0) {
+    const sparkline = renderMedianSparkline(
+      bisect.orderedProbesByCommitIndex.map((p) => p.candidateMedian),
+    );
+    lines.push("", `Median trend across probed commits (oldest → newest): \`${sparkline}\``, "");
+    lines.push(formatBisectProbesMarkdownTable(bisect));
+  }
+
+  lines.push("", `> **Confidence note**: ${bisect.confidenceNote}`);
+  return lines.join("\n");
+}
+
 export function buildComparisonCommentBody(params: {
   report: ComparisonReport;
   baseSha: string;
@@ -21,9 +107,20 @@ export function buildComparisonCommentBody(params: {
   samplesPerCommit: number;
   warmupDiscarded: number;
   dashboardUrl?: string;
+  bisect?: BisectPipelineResult;
+  commitUrlBase?: string;
 }): string {
-  const { report, baseSha, headSha, fingerprint, samplesPerCommit, warmupDiscarded, dashboardUrl } =
-    params;
+  const {
+    report,
+    baseSha,
+    headSha,
+    fingerprint,
+    samplesPerCommit,
+    warmupDiscarded,
+    dashboardUrl,
+    bisect,
+    commitUrlBase,
+  } = params;
 
   const badge =
     report.overallVerdict === "regression"
@@ -47,6 +144,37 @@ export function buildComparisonCommentBody(params: {
     "> **Noise note**: Results are tested with two-sided Mann-Whitney U (Holm-corrected across benchmarks) and seeded percentile bootstrap 95% confidence intervals over interleaved A/B rounds. Shared-host CPU/I/O contention can still introduce variance, so small effects near the threshold should be interpreted cautiously.",
   ];
 
+  if (bisect !== undefined) {
+    lines.push(
+      "",
+      buildBisectMarkdownSection({
+        bisect,
+        ...(commitUrlBase !== undefined ? { commitUrlBase } : {}),
+      }),
+    );
+  }
+
+  return lines.join("\n");
+}
+
+export function buildBisectOnlyCommentBody(params: {
+  bisect: BisectPipelineResult;
+  dashboardUrl?: string;
+  commitUrlBase?: string;
+}): string {
+  const lines = [
+    PERFBISECT_COMMENT_MARKER,
+    "### PerfBisect Report: **Auto-Bisect Summary**",
+    "",
+    `- **Baseline (merge-base)**: \`${params.bisect.baseSha.slice(0, 7)}\``,
+    `- **PR Head**: \`${params.bisect.headSha.slice(0, 7)}\``,
+    ...(params.dashboardUrl ? [`- **Dashboard**: ${params.dashboardUrl}`] : []),
+    "",
+    buildBisectMarkdownSection({
+      bisect: params.bisect,
+      ...(params.commitUrlBase !== undefined ? { commitUrlBase: params.commitUrlBase } : {}),
+    }),
+  ];
   return lines.join("\n");
 }
 

@@ -1,19 +1,36 @@
 export { createDbConnection, type DbConnection } from "./client.js";
 export { runMigrations } from "./migrate.js";
 export {
+  ensureRepositoryRecord,
+  getLatestBisectRunForCommits,
+  getMemoizedBisectProbe,
+  getStoredComparisonForCommits,
   hashEnvironmentFingerprint,
+  persistBisectResult,
   persistComparisonResult,
+  saveMemoizedBisectProbe,
   updatePullRequestCommentAndCheck,
   upsertRepositoryAndPullRequest,
   type CommitMetadataInput,
+  type MemoizedBisectProbeRecord,
+  type PersistBisectProbeEntry,
+  type PersistBisectRunInput,
   type PersistComparisonInput,
   type PersistedComparisonIds,
+  type StoredComparisonResult,
   type UpsertPullRequestInput,
 } from "./repository.js";
 export type {
   BenchmarkRunRow,
   BenchmarkRunsTable,
   BenchmarkSamplesTable,
+  BisectProbeRow,
+  BisectProbesTable,
+  BisectRunProbeRow,
+  BisectRunProbesTable,
+  BisectRunRow,
+  BisectRunsTable,
+  BisectStatus,
   CommitsTable,
   ComparisonRow,
   ComparisonsTable,
@@ -27,5 +44,6 @@ export type {
   PullRequestsTable,
   RepositoriesTable,
   SchemaMigrationsTable,
+  StoredBenchmarkSeries,
   WebhookDeliveriesTable,
 } from "./schema.js";

@@ -85,7 +85,49 @@ export function createDemoRepo(targetDirArg) {
   runGit(repoDir, ["commit", "-m", "feat: add extra workload passes"]);
   const c3 = runGit(repoDir, ["rev-parse", "HEAD"]);
 
-  return { repoDir, c1, c2, c3 };
+  // pr-multi branch: 8 commits branched from C1 where commit 5 introduces the ~30% slowdown
+  runGit(repoDir, ["checkout", "-b", "pr-multi", c1]);
+  const prMultiCommits = [];
+  let currentWorkload = readFileSync(workloadPath, "utf8");
+
+  for (let i = 1; i <= 8; i++) {
+    if (i === 5) {
+      const regressed = currentWorkload.replace(
+        "export const WORKLOAD_PASSES = 10;",
+        "export const WORKLOAD_PASSES = 13;",
+      );
+      if (regressed === currentWorkload) {
+        throw new Error("Failed to inject slowdown at commit 5 on pr-multi");
+      }
+      currentWorkload = regressed;
+      writeFileSync(workloadPath, currentWorkload, "utf8");
+      runGit(repoDir, ["add", "."]);
+      runGit(repoDir, ["commit", "-m", "feat: increase workload passes (5/8 regression)"]);
+    } else {
+      const marker = `\n// pr-multi harmless refactor step ${i}\n`;
+      currentWorkload = `${currentWorkload.trimEnd()}${marker}`;
+      writeFileSync(workloadPath, currentWorkload, "utf8");
+      runGit(repoDir, ["add", "."]);
+      runGit(repoDir, ["commit", "-m", `refactor: harmless cleanup ${i}/8`]);
+    }
+    prMultiCommits.push(runGit(repoDir, ["rev-parse", "HEAD"]));
+  }
+
+  const prMultiCulpritSha = prMultiCommits[4];
+  const prMultiHeadSha = prMultiCommits[prMultiCommits.length - 1];
+  runGit(repoDir, ["checkout", "main"]);
+
+  return {
+    repoDir,
+    c1,
+    c2,
+    c3,
+    prMultiBranch: "pr-multi",
+    prMultiCommits,
+    prMultiBaseSha: c1,
+    prMultiCulpritSha,
+    prMultiHeadSha,
+  };
 }
 
 function isMainModule() {
@@ -100,18 +142,22 @@ function isMainModule() {
 
 if (isMainModule()) {
   const targetDir = process.argv[2];
-  const { repoDir, c1, c2, c3 } = createDemoRepo(targetDir);
+  const { repoDir, c1, c2, c3, prMultiCulpritSha, prMultiHeadSha } = createDemoRepo(targetDir);
 
   console.log(`Created PerfBisect demo repo at: ${repoDir}`);
   console.log("");
   console.log(`C1 (baseline):          ${c1}`);
   console.log(`C2 (harmless refactor): ${c2}`);
   console.log(`C3 (~30% slowdown):     ${c3}`);
+  console.log(`pr-multi culprit (5/8): ${prMultiCulpritSha}`);
+  console.log(`pr-multi head (8/8):    ${prMultiHeadSha}`);
   console.log("");
   console.log("Run with DockerRunner (requires Docker):");
   console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c2} --runner docker`);
   console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c3} --runner docker`);
+  console.log(`  npm run cli -- bisect "${repoDir}" ${c1} ${prMultiHeadSha} --runner docker`);
   console.log("");
   console.log("Run without Docker (FakeRunner):");
   console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c2} --runner fake`);
+  console.log(`  npm run cli -- bisect "${repoDir}" ${c1} ${prMultiHeadSha} --runner fake`);
 }

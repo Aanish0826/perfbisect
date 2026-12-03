@@ -7,6 +7,8 @@ import type { ComparisonReport } from "@perfbisect/stats";
 import { createDbConnection } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
 import { GitService } from "./git/git-service.js";
+import { renderMedianSparkline } from "./github/comments.js";
+import { type BisectPipelineResult, runBisectPipeline } from "./pipeline/bisect-pipeline.js";
 import { runComparePipeline } from "./pipeline/compare-pipeline.js";
 import { DockerRunner } from "./runner/docker-runner.js";
 import { FakeRunner } from "./runner/fake-runner.js";
@@ -23,6 +25,16 @@ export interface ParsedCompareArgs {
   runner: CliRunnerKind;
 }
 
+export interface ParsedBisectArgs {
+  command: "bisect";
+  repoPath: string;
+  goodSha: string;
+  badSha: string;
+  runner: CliRunnerKind;
+}
+
+export type ParsedCliArgs = ParsedCompareArgs | ParsedBisectArgs;
+
 export class CliUsageError extends Error {
   public constructor(message: string) {
     super(message);
@@ -30,11 +42,11 @@ export class CliUsageError extends Error {
   }
 }
 
-export function parseCliArgs(argv: readonly string[]): ParsedCompareArgs {
+export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const [command, ...rest] = argv;
-  if (command !== "compare") {
+  if (command !== "compare" && command !== "bisect") {
     throw new CliUsageError(
-      "Usage: perfbisect compare <repoPath> <baseSha> <headSha> [--runner docker|fake|local]",
+      "Usage:\n  perfbisect compare <repoPath> <baseSha> <headSha> [--runner docker|fake|local]\n  perfbisect bisect <repoPath> <goodSha> <badSha> [--runner docker|fake|local]",
     );
   }
 
@@ -67,21 +79,33 @@ export function parseCliArgs(argv: readonly string[]): ParsedCompareArgs {
   }
 
   if (positional.length !== 3) {
-    throw new CliUsageError(
-      "Usage: perfbisect compare <repoPath> <baseSha> <headSha> [--runner docker|fake|local]",
-    );
+    const sig =
+      command === "compare"
+        ? "perfbisect compare <repoPath> <baseSha> <headSha> [--runner docker|fake|local]"
+        : "perfbisect bisect <repoPath> <goodSha> <badSha> [--runner docker|fake|local]";
+    throw new CliUsageError(`Usage: ${sig}`);
   }
 
-  const [repoPath, baseSha, headSha] = positional;
-  if (!repoPath || !baseSha || !headSha) {
-    throw new CliUsageError("repoPath, baseSha, and headSha are required");
+  const [repoPath, firstSha, secondSha] = positional;
+  if (!repoPath || !firstSha || !secondSha) {
+    throw new CliUsageError("repoPath and both commit SHAs/refs are required");
+  }
+
+  if (command === "compare") {
+    return {
+      command: "compare",
+      repoPath,
+      baseSha: firstSha,
+      headSha: secondSha,
+      runner,
+    };
   }
 
   return {
-    command: "compare",
+    command: "bisect",
     repoPath,
-    baseSha,
-    headSha,
+    goodSha: firstSha,
+    badSha: secondSha,
     runner,
   };
 }
@@ -153,6 +177,91 @@ export function formatComparisonTable(
   return lines.join("\n");
 }
 
+/** Formats a bisect result into a human-readable ASCII probe table + verdict summary. */
+export function formatBisectTable(result: BisectPipelineResult): string {
+  const headers = [
+    "Idx",
+    "Commit",
+    "Benchmark",
+    "Base Median",
+    "Cand Median",
+    "Change %",
+    "95% CI",
+    "Adj. p",
+    "Verdict",
+    "Note",
+  ];
+
+  const rows = result.orderedProbesByCommitIndex.map((p) => {
+    const notes: string[] = [];
+    if (p.fromCache) notes.push("cached");
+    if (p.extraRounds > 0) notes.push(`+${p.extraRounds}r`);
+    if (p.borderline) notes.push("borderline");
+    return [
+      String(p.commitIndex),
+      p.candidateSha.slice(0, 7),
+      p.benchmarkName,
+      `${p.baseMedian.toFixed(3)} ${p.unit}`,
+      `${p.candidateMedian.toFixed(3)} ${p.unit}`,
+      formatSignedPct(p.changePct),
+      `[${formatSignedPct(p.ciLowerPct)}, ${formatSignedPct(p.ciUpperPct)}]`,
+      formatPValue(p.adjustedPValue),
+      p.verdict,
+      notes.join(",") || "-",
+    ];
+  });
+
+  const widths = headers.map((h, colIdx) =>
+    Math.max(h.length, ...rows.map((r) => (r[colIdx] ?? "").length)),
+  );
+
+  const formatRow = (cols: readonly string[]): string =>
+    cols
+      .map((cell, idx) => {
+        const w = widths[idx] ?? cell.length;
+        return idx === 0 || idx === 1 || idx === 2 || idx === 8 || idx === 9
+          ? padRight(cell, w)
+          : padLeft(cell, w);
+      })
+      .join(" | ");
+
+  const sep = widths.map((w) => "-".repeat(w)).join("-+-");
+  const lines = [
+    `PerfBisect Bisect: ${result.baseSha.slice(0, 7)} .. ${result.headSha.slice(0, 7)} (${result.bisectedCommits.length}/${result.totalCommitsInRange} commits, probes=${result.probesUsed}/${result.probeBudget}, cached=${result.cachedProbeHits})`,
+  ];
+
+  if (result.truncatedToNewest) {
+    lines.push(
+      `Note: Range capped to newest ${result.bisectedCommits.length} of ${result.totalCommitsInRange} commits.`,
+    );
+  }
+
+  if (rows.length > 0) {
+    const sparkline = renderMedianSparkline(
+      result.orderedProbesByCommitIndex.map((p) => p.candidateMedian),
+    );
+    lines.push("", formatRow(headers), sep, ...rows.map((r) => formatRow(r)));
+    lines.push("", `Median trend: ${sparkline}`);
+  }
+
+  lines.push("");
+  if (result.status === "culprit_found" && result.culprit !== undefined) {
+    const c = result.culprit;
+    lines.push(
+      `Likely Culprit: ${c.sha} (${c.sha.slice(0, 7)}) — ${c.message ?? "(no message)"} [${c.authorName ?? "unknown"}]`,
+      `Effect: ${c.benchmarkName} ${formatSignedPct(c.changePct)} ([${formatSignedPct(c.ciLowerPct)}, ${formatSignedPct(c.ciUpperPct)}]), adj. p=${formatPValue(c.adjustedPValue)}`,
+    );
+  } else if (result.status === "no_regression") {
+    lines.push("Result: NO REGRESSION detected at head commit.");
+  } else {
+    lines.push(
+      `Result: INCONCLUSIVE (${result.inconclusiveReason ?? "no single culprit identified"})`,
+    );
+  }
+  lines.push(`Confidence: ${result.confidenceNote}`);
+  return lines.join("\n");
+}
+
 export function createRunnerByKind(kind: CliRunnerKind): Runner {
   if (kind === "docker") {
     return new DockerRunner();
@@ -191,7 +300,7 @@ export async function runCli(
       console.error(line);
     });
 
-  let parsed: ParsedCompareArgs;
+  let parsed: ParsedCliArgs;
   try {
     parsed = parseCliArgs(argv);
   } catch (error) {
@@ -212,29 +321,57 @@ export async function runCli(
       await runMigrations(dbConn.pool);
     }
 
-    const result = await runComparePipeline({
-      repoPath: path.resolve(parsed.repoPath),
-      baseSha: parsed.baseSha,
-      headSha: parsed.headSha,
+    if (parsed.command === "compare") {
+      const result = await runComparePipeline({
+        repoPath: path.resolve(parsed.repoPath),
+        baseSha: parsed.baseSha,
+        headSha: parsed.headSha,
+        gitService,
+        runner,
+        ...(dbConn !== undefined ? { db: dbConn.db } : {}),
+      });
+
+      stdout(
+        formatComparisonTable(result.report, {
+          baseSha: result.baseSha,
+          headSha: result.headSha,
+        }),
+      );
+
+      if (result.persisted !== undefined) {
+        stdout(
+          `Stored in Postgres (base_run=${result.persisted.baseRunId}, head_run=${result.persisted.headRunId})`,
+        );
+      }
+
+      return result.report.overallVerdict === "regression" ? 1 : 0;
+    }
+
+    const resolvedPath = path.resolve(parsed.repoPath);
+    const bisectResult = await runBisectPipeline({
+      repoPath: resolvedPath,
+      repoFullName: `local/${path.basename(resolvedPath)}`,
+      goodSha: parsed.goodSha,
+      badSha: parsed.badSha,
       gitService,
       runner,
+      maxCommits: envConfig.MAX_BISECT_COMMITS,
+      maxExtraRounds: envConfig.BISECT_MAX_EXTRA_ROUNDS,
+      ...(envConfig.BISECT_MAX_PROBES !== undefined
+        ? { maxProbes: envConfig.BISECT_MAX_PROBES }
+        : {}),
       ...(dbConn !== undefined ? { db: dbConn.db } : {}),
     });
 
-    stdout(
-      formatComparisonTable(result.report, {
-        baseSha: result.baseSha,
-        headSha: result.headSha,
-      }),
-    );
+    stdout(formatBisectTable(bisectResult));
 
-    if (result.persisted !== undefined) {
-      stdout(
-        `Stored in Postgres (base_run=${result.persisted.baseRunId}, head_run=${result.persisted.headRunId})`,
-      );
+    if (bisectResult.bisectRunId !== undefined) {
+      stdout(`Stored in Postgres (bisect_run=${bisectResult.bisectRunId})`);
     }
 
-    return result.report.overallVerdict === "regression" ? 1 : 0;
+    if (bisectResult.status === "culprit_found") return 1;
+    if (bisectResult.status === "no_regression") return 0;
+    return 2;
   } catch (error) {
     stderr(error instanceof Error ? error.message : String(error));
     return 2;

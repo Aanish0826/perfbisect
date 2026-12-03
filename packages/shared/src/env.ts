@@ -55,6 +55,12 @@ const commonEnvSchema = z.object({
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(2),
   MAX_CONCURRENT_JOBS_PER_INSTALL: z.coerce.number().int().min(1).max(32).default(2),
   DASHBOARD_BASE_URL: z.string().url().default("http://localhost:5173"),
+
+  MAX_BISECT_COMMITS: z.coerce.number().int().min(1).max(512).default(64),
+  BISECT_MAX_EXTRA_ROUNDS: z.coerce.number().int().min(0).max(200).default(15),
+  BISECT_MAX_PROBES: optionalNonEmptyString.pipe(
+    z.coerce.number().int().min(1).max(100).optional(),
+  ),
 });
 
 export type BaseEnvConfig = z.infer<typeof commonEnvSchema>;

@@ -8,10 +8,13 @@ export { startServer } from "./server.js";
 export {
   CliUsageError,
   createRunnerByKind,
+  formatBisectTable,
   formatComparisonTable,
   parseCliArgs,
   runCli,
   type CliRunnerKind,
+  type ParsedBisectArgs,
+  type ParsedCliArgs,
   type ParsedCompareArgs,
   type RunCliDependencies,
 } from "./cli.js";

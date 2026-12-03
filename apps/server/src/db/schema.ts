@@ -1,5 +1,5 @@
 import type { ContainerLimits, PerfBisectConfig } from "@perfbisect/shared";
-import type { BenchmarkDirection, Verdict } from "@perfbisect/stats";
+import type { BenchmarkDirection, ComparisonReport, Verdict } from "@perfbisect/stats";
 import type { ColumnType, Generated, Selectable } from "kysely";
 
 export type Timestamp = ColumnType<Date, Date | string | undefined, Date | string>;
@@ -156,6 +156,93 @@ export interface WebhookDeliveriesTable {
   received_at: Timestamp;
 }
 
+export type BisectStatus = "culprit_found" | "inconclusive" | "no_regression";
+
+export interface StoredBenchmarkSeries {
+  name: string;
+  unit: string;
+  direction: BenchmarkDirection;
+  baseSamples: number[];
+  headSamples: number[];
+}
+
+export interface BisectProbesTable {
+  id: Generated<string>;
+  repository_id: string;
+  base_sha: string;
+  candidate_sha: string;
+  verdict: Verdict;
+  extra_rounds_collected: Generated<number>;
+  samples_per_commit: number;
+  primary_benchmark: string;
+  primary_unit: string;
+  base_median: number;
+  head_median: number;
+  change_pct: number;
+  ci_lower_pct: number;
+  ci_upper_pct: number;
+  adjusted_p_value: number;
+  report: ComparisonReport;
+  series: StoredBenchmarkSeries[];
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export interface BisectRunsTable {
+  id: Generated<string>;
+  repository_id: string;
+  pull_request_id: string | null;
+  job_id: string | null;
+  base_sha: string;
+  head_sha: string;
+  status: BisectStatus;
+  inconclusive_reason: string | null;
+  total_commits_in_range: number;
+  bisected_commits_count: number;
+  truncated_to_newest: Generated<boolean>;
+  probes_used: number;
+  probe_budget: number;
+  culprit_sha: string | null;
+  culprit_author_name: string | null;
+  culprit_author_email: string | null;
+  culprit_message: string | null;
+  culprit_committed_at: Date | string | null;
+  culprit_benchmark_name: string | null;
+  culprit_unit: string | null;
+  culprit_base_median: number | null;
+  culprit_head_median: number | null;
+  culprit_change_pct: number | null;
+  culprit_ci_lower_pct: number | null;
+  culprit_ci_upper_pct: number | null;
+  culprit_adjusted_p_value: number | null;
+  confidence_note: string;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export interface BisectRunProbesTable {
+  id: Generated<string>;
+  bisect_run_id: string;
+  probe_order: number;
+  commit_index: number;
+  candidate_sha: string;
+  commit_author_name: string | null;
+  commit_message: string | null;
+  benchmark_name: string;
+  unit: string;
+  base_median: number;
+  candidate_median: number;
+  change_pct: number;
+  ci_lower_pct: number;
+  ci_upper_pct: number;
+  adjusted_p_value: number;
+  verdict: Verdict;
+  borderline: Generated<boolean>;
+  extra_rounds: Generated<number>;
+  from_cache: Generated<boolean>;
+  created_at: Timestamp;
+}
+
 export interface SchemaMigrationsTable {
   version: string;
   applied_at: Timestamp;
@@ -171,9 +258,15 @@ export interface Database {
   comparisons: ComparisonsTable;
   jobs: JobsTable;
   webhook_deliveries: WebhookDeliveriesTable;
+  bisect_probes: BisectProbesTable;
+  bisect_runs: BisectRunsTable;
+  bisect_run_probes: BisectRunProbesTable;
   schema_migrations: SchemaMigrationsTable;
 }
 
 export type JobRow = Selectable<JobsTable>;
 export type ComparisonRow = Selectable<ComparisonsTable>;
 export type BenchmarkRunRow = Selectable<BenchmarkRunsTable>;
+export type BisectProbeRow = Selectable<BisectProbesTable>;
+export type BisectRunRow = Selectable<BisectRunsTable>;
+export type BisectRunProbeRow = Selectable<BisectRunProbesTable>;

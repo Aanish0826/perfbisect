@@ -7,4 +7,6 @@ coverage/
 *.pem
 .perfbisect-mirrors/
 .perfbisect-worktrees/
+eval-results/*
+!eval-results/published/
 
