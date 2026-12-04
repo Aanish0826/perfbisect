@@ -216,6 +216,7 @@ select:focus-visible {
 .mono {
   font-family: var(--font-mono);
   font-size: 0.9em;
+  overflow-wrap: anywhere;
 }
 
 .grid {
@@ -364,9 +365,17 @@ tr:last-child td {
 
 .kv-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 0.85rem 1.25rem;
   margin: 0;
+}
+
+.kv-list-provenance {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+}
+
+.kv-item {
+  min-width: 0;
 }
 
 .kv-item dt {
@@ -379,6 +388,48 @@ tr:last-child td {
 .kv-item dd {
   margin: 0.15rem 0 0;
   font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.digest-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.copy-digest-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0.15rem 0.45rem;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 500;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.copy-digest-btn:hover {
+  border-color: var(--accent);
+}
+
+.copy-digest-status {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--accent);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
 }
 
 .culprit-card {

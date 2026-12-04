@@ -1,12 +1,27 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type ApiEvaluationResponse, fetchEvaluation } from "../api.js";
 import { BisectAccuracyChart, FprChart, RecallChart } from "../components/EvaluationCharts.js";
 import { EmptyState, ErrorState, LoadingState } from "../components/StatusViews.js";
+
+function truncateDigest(digest: string, maxLen = 28): string {
+  if (digest.length <= maxLen) return digest;
+  return `${digest.slice(0, 18)}…${digest.slice(-6)}`;
+}
 
 export function EvaluationPage({ adminToken }: { adminToken: string }) {
   const [data, setData] = useState<ApiEvaluationResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [copiedDigest, setCopiedDigest] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,7 +118,7 @@ export function EvaluationPage({ adminToken }: { adminToken: string }) {
 
       <section className="card" aria-labelledby="eval-provenance">
         <h2 id="eval-provenance">Provenance &amp; Environment</h2>
-        <dl className="kv-list">
+        <dl className="kv-list kv-list-provenance">
           <div className="kv-item">
             <dt>Total Trials</dt>
             <dd>{totalTrials}</dd>
@@ -126,8 +141,38 @@ export function EvaluationPage({ adminToken }: { adminToken: string }) {
           </div>
           <div className="kv-item">
             <dt>Docker Image &amp; Digest</dt>
-            <dd className="mono">
-              {s.dockerImage} ({s.dockerImageDigest})
+            <dd>
+              <div className="digest-row">
+                <span className="mono">{s.dockerImage}</span>
+                <button
+                  type="button"
+                  className="copy-digest-btn"
+                  title={s.dockerImageDigest}
+                  aria-label={`Copy full Docker image digest: ${s.dockerImageDigest}`}
+                  onClick={() => {
+                    const copy = async (): Promise<void> => {
+                      try {
+                        await navigator.clipboard.writeText(s.dockerImageDigest);
+                        setCopiedDigest(true);
+                        if (copyTimerRef.current !== null) {
+                          window.clearTimeout(copyTimerRef.current);
+                        }
+                        copyTimerRef.current = window.setTimeout(() => {
+                          setCopiedDigest(false);
+                        }, 2000);
+                      } catch {
+                        // Ignore clipboard permission errors in restricted contexts
+                      }
+                    };
+                    void copy();
+                  }}
+                >
+                  <span>{truncateDigest(s.dockerImageDigest)}</span>
+                  <span className="copy-digest-status" aria-live="polite">
+                    {copiedDigest ? "Copied" : "Copy"}
+                  </span>
+                </button>
+              </div>
             </dd>
           </div>
           <div className="kv-item">

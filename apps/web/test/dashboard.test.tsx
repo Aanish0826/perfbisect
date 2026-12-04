@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import axe from "axe-core";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -377,6 +377,77 @@ describe("Dashboard UI components", () => {
     expect(screen.getByText("/repo/eval-results/published")).toBeInTheDocument();
     expect(screen.getAllByText(/missing: metadata\.json/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("docker-eval-v1")).toBeInTheDocument();
+  });
+
+  it("renders long provenance values cleanly, truncates long digests, and copies the full digest on click", async () => {
+    const baseSummary = FIXTURE_EVAL.summary;
+    if (baseSummary === null) throw new Error("Expected fixture eval summary");
+
+    const longCommit = "aaca74d8237e9f1b4c2d8e0f1122334455667788";
+    const longNode = "v24.13.1-custom-lts-build+20261204";
+    const longDigest =
+      "node@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0";
+    const longCpu =
+      "13th Gen Intel(R) Core(TM) i5-1335U Dual-Cluster Mobile Workstation Processor @ 4.60GHz";
+
+    const longEval: ApiEvaluationResponse = {
+      ...FIXTURE_EVAL,
+      summary: {
+        ...baseSummary,
+        gitCommit: longCommit,
+        nodeVersion: longNode,
+        dockerImageDigest: longDigest,
+        fingerprint: {
+          ...baseSummary.fingerprint,
+          cpuModel: longCpu,
+        },
+      },
+    };
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(longEval), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const { container } = render(
+      <MemoryRouter initialEntries={["/evaluation"]}>
+        <Routes>
+          <Route path="/evaluation" element={<EvaluationPage adminToken="" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText(longCommit)).toBeInTheDocument();
+    expect(screen.getByText(longNode)).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(longCpu.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))),
+    ).toBeInTheDocument();
+
+    const copyBtn = screen.getByRole("button", {
+      name: new RegExp(`Copy full Docker image digest: ${longDigest}`),
+    });
+    expect(copyBtn).toHaveAttribute("title", longDigest);
+    expect(copyBtn).toHaveTextContent("node@sha256:2cf067…febfc0");
+    expect(copyBtn).toHaveTextContent("Copy");
+
+    fireEvent.click(copyBtn);
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(longDigest);
+    });
+    expect(await screen.findByText("Copied")).toBeInTheDocument();
+
+    const provenanceCard = container.querySelector(".kv-list-provenance");
+    expect(provenanceCard).not.toBeNull();
+    const axeResults = await axe.run(container);
+    expect(axeResults.violations).toEqual([]);
   });
 
   it("passes axe-core accessibility checks on key dashboard shell and chart components", async () => {
