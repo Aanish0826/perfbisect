@@ -21,6 +21,8 @@ export interface JobPayload {
   checkRunId?: number;
   pullRequestId?: string;
   githubRepoId?: string;
+  resolveMergeBase?: boolean;
+  targetBranchSha?: string;
 }
 
 export interface RepositoriesTable {

@@ -1,6 +1,20 @@
 {
   "name": "@perfbisect/stats",
   "version": "0.1.0",
+  "description": "Mann-Whitney U, Holm-Bonferroni, bootstrap CI, and Clopper-Pearson statistics engine for PerfBisect",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aanish0826/perfbisect.git",
+    "directory": "packages/stats"
+  },
+  "keywords": [
+    "perfbisect",
+    "statistics",
+    "mann-whitney",
+    "bootstrap",
+    "clopper-pearson"
+  ],
   "private": true,
   "type": "module",
   "main": "./dist/index.js",

@@ -1,6 +1,21 @@
 {
   "name": "perfbisect",
   "version": "0.1.0",
+  "description": "Statistical microbenchmark regression detection and auto-bisect GitHub App with sandboxed Docker execution",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aanish0826/perfbisect.git"
+  },
+  "keywords": [
+    "benchmarking",
+    "performance-regression",
+    "git-bisect",
+    "github-app",
+    "statistics",
+    "docker",
+    "mann-whitney"
+  ],
   "private": true,
   "type": "module",
   "workspaces": [
@@ -25,12 +40,14 @@
     "eval:report": "tsx apps/eval/src/cli.ts report",
     "eval:simulated": "tsx apps/eval/src/cli.ts run --mode simulated",
     "demo:repo": "node scripts/make-demo-repo.mjs",
+    "demo:seed": "tsx apps/server/src/demo-seed.ts",
     "dev:server": "node --env-file=.env apps/server/dist/server.js",
     "dev:api": "node --env-file=.env apps/server/dist/server.js --api-only",
     "dev:web": "npm --workspace @perfbisect/web run dev",
     "build:web": "npm --workspace @perfbisect/web run build",
     "dev:smee": "node scripts/dev-smee.mjs",
-    "simulate": "tsx packages/stats/src/simulate.ts"
+    "simulate": "tsx packages/stats/src/simulate.ts",
+    "verify:all": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm test"
   },
   "devDependencies": {
     "@eslint/js": "^9.20.0",

@@ -14,6 +14,7 @@ import {
 import type { Database, JobPayload, JobRow } from "../db/schema.js";
 import type { GitService } from "../git/git-service.js";
 import type { JobQueue } from "../queue/pg-queue.js";
+import { classifyFailure } from "../queue/failure-classification.js";
 import {
   PERFBISECT_CHECK_NAME,
   buildComparisonCheckOutput,
@@ -67,6 +68,14 @@ export class PgDeliveryStore implements DeliveryStore {
     this.pool = pool;
   }
 
+  public async hasDelivery(deliveryId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      "SELECT 1 FROM webhook_deliveries WHERE delivery_id = $1 LIMIT 1",
+      [deliveryId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
   public async tryRecordDelivery(deliveryId: string, eventName: string): Promise<boolean> {
     const res = await this.pool.query(
       `INSERT INTO webhook_deliveries (delivery_id, event_name)
@@ -82,6 +91,11 @@ export class PgDeliveryStore implements DeliveryStore {
 /** In-memory delivery store for offline unit tests. */
 export class InMemoryDeliveryStore implements DeliveryStore {
   private readonly seen = new Set<string>();
+
+  public async hasDelivery(deliveryId: string): Promise<boolean> {
+    await Promise.resolve();
+    return this.seen.has(deliveryId);
+  }
 
   public async tryRecordDelivery(deliveryId: string): Promise<boolean> {
     await Promise.resolve();
@@ -336,28 +350,18 @@ export async function handlePullRequestWebhook(
   }
 
   const mirrorDir = sanitizeMirrorDir(deps.mirrorRoot, repoFullName);
-  const token = await deps.githubClient.getInstallationToken(installationId);
-
-  let baselineSha: string;
-  if (deps.resolveMergeBase !== undefined) {
-    baselineSha = await deps.resolveMergeBase({
-      repoFullName,
-      repoUrl: event.repository.clone_url,
-      mirrorDir,
-      pullNumber: prNumber,
-      baseSha: event.pull_request.base.sha,
-      headSha,
-      token,
-    });
-  } else {
-    await deps.gitService.cloneOrFetch({
-      repoUrl: event.repository.clone_url,
-      mirrorDir,
-      token,
-      pullNumber: prNumber,
-    });
-    baselineSha = await deps.gitService.mergeBase(mirrorDir, event.pull_request.base.sha, headSha);
-  }
+  const baselineSha =
+    deps.resolveMergeBase !== undefined
+      ? await deps.resolveMergeBase({
+          repoFullName,
+          repoUrl: event.repository.clone_url,
+          mirrorDir,
+          pullNumber: prNumber,
+          baseSha: event.pull_request.base.sha,
+          headSha,
+          token: "",
+        })
+      : event.pull_request.base.sha;
 
   const resolvedLog = {
     ...baseLog,
@@ -377,25 +381,10 @@ export async function handlePullRequestWebhook(
     githubRepoId: String(event.repository.id),
     baseSha: baselineSha,
     headSha,
+    targetBranchSha: event.pull_request.base.sha,
+    resolveMergeBase: deps.resolveMergeBase === undefined,
     runnerType: deps.runnerType ?? "docker",
   });
-
-  const createQueuedCheck = async (): Promise<number> => {
-    const check = await deps.githubClient.createCheckRun({
-      owner,
-      repo: repoName,
-      installationId,
-      name: PERFBISECT_CHECK_NAME,
-      headSha,
-      status: "queued",
-      ...(detailsUrl !== undefined ? { detailsUrl } : {}),
-    });
-    deps.logger?.info(
-      { ...resolvedLog, checkRunId: check.id, operation: "created", status: "queued" },
-      "check run created/updated",
-    );
-    return check.id;
-  };
 
   const handleDuplicateJob = async (
     existingJob: JobRow,
@@ -515,24 +504,16 @@ export async function handlePullRequestWebhook(
       existingJob.status === "completed"
     ) {
       const previousStatus = existingJob.status;
-      const checkRunId = createdQueuedCheckId ?? (await createQueuedCheck());
-      if (deps.db !== undefined && pullRequestId !== undefined) {
-        await updatePullRequestCommentAndCheck(deps.db, pullRequestId, {
-          lastCheckRunId: String(checkRunId),
-        });
-      }
       const requeued = await deps.queue.requeue(existingJob.id, {
         prNumber,
-        checkRunId: String(checkRunId),
         installationId,
-        payload: buildPayload(checkRunId),
+        payload: buildPayload(),
       });
       if (requeued !== null) {
         deps.logger?.info(
           {
             ...resolvedLog,
             jobId: requeued.id,
-            checkRunId,
             requeuedFrom: previousStatus,
           },
           `enqueued job ${requeued.id}`,
@@ -544,7 +525,6 @@ export async function handlePullRequestWebhook(
               ? "requeued_missing_results"
               : `requeued_${previousStatus}_job`,
           jobId: requeued.id,
-          checkRunId,
         };
       }
     }
@@ -598,37 +578,25 @@ export async function handlePullRequestWebhook(
     return await handleDuplicateJob(existingJob, undefined);
   }
 
-  const queuedCheckId = await createQueuedCheck();
   const enqueued = await deps.queue.enqueue({
     jobType: "compare",
     repoFullName,
     repositoryId,
     installationId,
     prNumber,
-    checkRunId: String(queuedCheckId),
     baseSha: baselineSha,
     headSha,
-    payload: buildPayload(queuedCheckId),
+    payload: buildPayload(),
   });
 
-  if (deps.db !== undefined && pullRequestId !== undefined) {
-    await updatePullRequestCommentAndCheck(deps.db, pullRequestId, {
-      lastCheckRunId: String(queuedCheckId),
-    });
-  }
-
   if (!enqueued.created) {
-    return await handleDuplicateJob(enqueued.job, queuedCheckId);
+    return await handleDuplicateJob(enqueued.job, undefined);
   }
 
-  deps.logger?.info(
-    { ...resolvedLog, jobId: enqueued.job.id, checkRunId: queuedCheckId },
-    `enqueued job ${enqueued.job.id}`,
-  );
+  deps.logger?.info({ ...resolvedLog, jobId: enqueued.job.id }, `enqueued job ${enqueued.job.id}`);
   return {
     status: "enqueued",
     jobId: enqueued.job.id,
-    checkRunId: queuedCheckId,
   };
 }
 
@@ -708,16 +676,19 @@ export function buildWebhookServer(deps: WebhookDependencies): FastifyInstance {
         return await reply.code(400).send({ error: "Malformed JSON payload" });
       }
 
-      const isNewDelivery = await deps.deliveryStore.tryRecordDelivery(deliveryId, eventName);
-      if (!isNewDelivery) {
-        deps.logger?.info(
-          { deliveryId, event: eventName, reason: "duplicate_delivery" },
-          "replay delivery ignored",
-        );
-        return await reply.code(200).send({ status: "ignored", reason: "duplicate_delivery" });
+      if (deps.deliveryStore.hasDelivery !== undefined) {
+        const alreadySeen = await deps.deliveryStore.hasDelivery(deliveryId);
+        if (alreadySeen) {
+          deps.logger?.info(
+            { deliveryId, event: eventName, reason: "duplicate_delivery" },
+            "replay delivery ignored",
+          );
+          return await reply.code(200).send({ status: "ignored", reason: "duplicate_delivery" });
+        }
       }
 
       if (eventName !== "pull_request") {
+        await deps.deliveryStore.tryRecordDelivery(deliveryId, eventName);
         const reason = `unsupported_event:${eventName}`;
         deps.logger?.info({ deliveryId, event: eventName, reason }, `ignored: ${reason}`);
         return await reply.code(200).send({ status: "ignored", reason });
@@ -728,11 +699,32 @@ export function buildWebhookServer(deps: WebhookDependencies): FastifyInstance {
           deliveryId,
           event: eventName,
         });
-        return await reply.code(200).send(result);
+        const recorded = await deps.deliveryStore.tryRecordDelivery(deliveryId, eventName);
+        if (!recorded) {
+          deps.logger?.info(
+            { deliveryId, event: eventName, reason: "duplicate_delivery" },
+            "replay delivery ignored",
+          );
+          return await reply.code(200).send({ status: "ignored", reason: "duplicate_delivery" });
+        }
+        return await reply.code(result.status === "enqueued" ? 202 : 200).send(result);
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        deps.logger?.error({ deliveryId, event: eventName, err: msg }, "Webhook processing failed");
-        return await reply.code(400).send({ error: msg });
+        const classified = classifyFailure(error);
+        const statusCode = classified.transient
+          ? 503
+          : classified.message.startsWith("Invalid pull_request webhook payload:")
+            ? 400
+            : 500;
+        deps.logger?.error(
+          {
+            deliveryId,
+            event: eventName,
+            transient: classified.transient,
+            err: classified.message,
+          },
+          "Webhook processing failed; delivery not recorded so redelivery can retry",
+        );
+        return await reply.code(statusCode).send({ error: classified.message });
       }
     });
 

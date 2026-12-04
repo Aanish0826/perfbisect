@@ -1,6 +1,21 @@
 {
   "name": "@perfbisect/server",
   "version": "0.1.0",
+  "description": "GitHub App webhook receiver, PostgreSQL job queue, Docker sandbox runner, auto-bisect, and read-only dashboard API",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aanish0826/perfbisect.git",
+    "directory": "apps/server"
+  },
+  "keywords": [
+    "perfbisect",
+    "github-app",
+    "fastify",
+    "postgresql",
+    "docker",
+    "bisect"
+  ],
   "private": true,
   "type": "module",
   "main": "./dist/index.js",

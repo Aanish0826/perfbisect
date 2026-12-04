@@ -43,6 +43,7 @@ PerfBisect explicitly reports **`inconclusive`** (never guessing a culprit) in t
 npm run cli -- bisect <repoPath> <goodSha> <badSha> --runner docker
 ```
 
-- Exit code `1`: culprit isolated (`culprit_found`)
 - Exit code `0`: no regression reproduced (`no_regression`)
-- Exit code `2`: inconclusive result or usage/runtime error
+- Exit code `1`: culprit isolated (`culprit_found`)
+- Exit code `3`: inconclusive result (`inconclusive`)
+- Exit code `2`: usage or runtime error

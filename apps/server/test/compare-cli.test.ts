@@ -219,5 +219,28 @@ describe("perfbisect bisect CLI", () => {
     expect(errOk).toEqual([]);
     expect(codeOk).toBe(0);
     expect(outOk.join("\n")).toContain("NO REGRESSION");
+
+    // Inconclusive non-monotonic history exits 3 (distinct from exit 2 runtime/usage errors)
+    const outInc: string[] = [];
+    const errInc: string[] = [];
+    const codeInc = await runCli(["bisect", repoDir, baseSha, headSha, "--runner", "fake"], {
+      env: {},
+      runnerFactory: () =>
+        new FakeRunner({
+          multipliersByCommit: {
+            [baseSha]: 1.0,
+            [commits[0] ?? ""]: 1.0,
+            [commits[1] ?? ""]: 1.3,
+            [culpritSha]: 1.0,
+            [headSha]: 1.3,
+          },
+        }),
+      stdout: (line) => outInc.push(line),
+      stderr: (line) => errInc.push(line),
+    });
+
+    expect(errInc).toEqual([]);
+    expect(codeInc).toBe(3);
+    expect(outInc.join("\n")).toContain("INCONCLUSIVE");
   }, 15_000);
 });

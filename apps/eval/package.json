@@ -1,6 +1,19 @@
 {
   "name": "@perfbisect/eval",
   "version": "0.1.0",
+  "description": "Resumable JSONL evaluation harness for PerfBisect false-positive rate, recall, noise CV, and bisect accuracy",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aanish0826/perfbisect.git",
+    "directory": "apps/eval"
+  },
+  "keywords": [
+    "perfbisect",
+    "evaluation",
+    "benchmarks",
+    "jsonl"
+  ],
   "private": true,
   "type": "module",
   "main": "./dist/index.js",

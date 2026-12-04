@@ -21,11 +21,13 @@ import {
 } from "../src/github/webhook.js";
 import type {
   EnqueueJobInput,
+  FailOptions,
   IdempotencyLookupInput,
   JobQueue,
   RequeueJobInput,
 } from "../src/queue/pg-queue.js";
-import { buildJobIdempotencyKey } from "../src/queue/queue-state.js";
+import { classifyFailure } from "../src/queue/failure-classification.js";
+import { buildJobIdempotencyKey, decideFailureOutcome } from "../src/queue/queue-state.js";
 import { JobWorker } from "../src/queue/worker.js";
 import { DEFAULT_DOCKER_LIMITS, buildDockerRunArgs } from "../src/runner/docker-runner.js";
 import { FakeRunner } from "../src/runner/fake-runner.js";
@@ -120,11 +122,27 @@ class InMemoryJobQueue implements JobQueue {
     return job;
   }
 
-  public async fail(jobId: string, workerId: string, err: string): Promise<JobRow | null> {
+  public async fail(
+    jobId: string,
+    workerId: string,
+    err: string,
+    options: FailOptions = {},
+  ): Promise<JobRow | null> {
     await Promise.resolve();
     const job = this.jobs.find((j) => j.id === jobId && j.lease_owner === workerId);
     if (job === undefined) return null;
-    job.status = job.attempts >= job.max_attempts ? "dead" : "failed";
+    const decision = decideFailureOutcome({
+      attempts: job.attempts,
+      maxAttempts: job.max_attempts,
+      baseBackoffMs: options.baseBackoffMs ?? 5_000,
+      maxBackoffMs: options.maxBackoffMs ?? 300_000,
+      jitterRatio: options.jitterRatio ?? 0.25,
+      ...(options.randomSample !== undefined ? { randomSample: options.randomSample } : {}),
+      ...(options.permanent !== undefined ? { permanent: options.permanent } : {}),
+    });
+    job.status = decision.nextStatus;
+    job.available_at = decision.nextAvailableAt;
+    job.lease_owner = null;
     job.last_error = err;
     return job;
   }
@@ -405,7 +423,7 @@ describe("Webhook signature verification, replay protection, and body limits", (
       },
       payload: validBody,
     });
-    expect(okRes.statusCode).toBe(200);
+    expect(okRes.statusCode).toBe(202);
     expect(queue.jobs).toHaveLength(1);
 
     const replayRes = await app.inject({
@@ -516,7 +534,7 @@ describe("Fork gating, label authorization, comment upsert, and worker check-run
       },
       payload: authorizedLabel,
     });
-    expect(res3.statusCode).toBe(200);
+    expect(res3.statusCode).toBe(202);
     expect(res3.json()).toMatchObject({ status: "enqueued" });
     expect(queue.jobs).toHaveLength(1);
 
@@ -968,7 +986,7 @@ describe("Webhook duplicate idempotency handling and structured pino logging", (
       },
       payload: openedBody,
     });
-    expect(res1.statusCode).toBe(200);
+    expect(res1.statusCode).toBe(202);
     expect(res1.json()).toMatchObject({ status: "enqueued", jobId: "1" });
 
     // Mark job 1 completed
@@ -1091,7 +1109,7 @@ describe("Webhook duplicate idempotency handling and structured pino logging", (
       },
       payload: openedBody,
     });
-    expect(resOpen.statusCode).toBe(200);
+    expect(resOpen.statusCode).toBe(202);
     expect(queue.jobs).toHaveLength(1);
 
     // 1. While job is running, a duplicate webhook does NOT create an orphaned queued check run
@@ -1149,7 +1167,7 @@ describe("Webhook duplicate idempotency handling and structured pino logging", (
       },
       payload: reopenedBody,
     });
-    expect(resReopen.statusCode).toBe(200);
+    expect(resReopen.statusCode).toBe(202);
     expect(resReopen.json()).toMatchObject({
       status: "enqueued",
       reason: "requeued_dead_job",
@@ -1176,7 +1194,7 @@ describe("Webhook duplicate idempotency handling and structured pino logging", (
       },
       payload: reopenedBody,
     });
-    expect(resReopenCancelled.statusCode).toBe(200);
+    expect(resReopenCancelled.statusCode).toBe(202);
     expect(resReopenCancelled.json()).toMatchObject({
       status: "enqueued",
       reason: "requeued_cancelled_job",
@@ -1219,6 +1237,316 @@ describe("Webhook duplicate idempotency handling and structured pino logging", (
 
     expect(capture.rawText()).not.toContain(installToken);
     expect(capture.rawText()).not.toContain(secret);
+
+    await app.close();
+  });
+});
+
+describe("Transient failure classification, worker retries, and redelivery safety", () => {
+  const secret = "transient-hardening-secret-1234";
+
+  it("classifies DNS, socket, git network, and GitHub 5xx/429 errors as transient and others as permanent", () => {
+    expect(
+      classifyFailure(
+        new Error(
+          "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
+        ),
+      ).transient,
+    ).toBe(true);
+    expect(
+      classifyFailure(Object.assign(new Error("socket reset"), { code: "ECONNRESET" })).transient,
+    ).toBe(true);
+    expect(
+      classifyFailure(Object.assign(new Error("timed out"), { code: "ETIMEDOUT" })).transient,
+    ).toBe(true);
+    expect(
+      classifyFailure(Object.assign(new Error("dns retry"), { code: "EAI_AGAIN" })).transient,
+    ).toBe(true);
+    expect(
+      classifyFailure(Object.assign(new Error("rate limited"), { status: 429 })).transient,
+    ).toBe(true);
+    expect(
+      classifyFailure(Object.assign(new Error("bad gateway"), { status: 502 })).transient,
+    ).toBe(true);
+
+    expect(classifyFailure(Object.assign(new Error("not found"), { status: 404 })).transient).toBe(
+      false,
+    );
+    expect(classifyFailure(new Error("unknown revision 'missing-sha'")).transient).toBe(false);
+    expect(classifyFailure(new Error("invalid perfbisect.yml: missing run field")).transient).toBe(
+      false,
+    );
+  });
+
+  it("retries transient fetch errors with backoff then succeeds, exhausts retries with neutral check, and does not retry permanent errors", async () => {
+    const repoDir = await makeTempDir("pb-transient-worker-");
+    await git(repoDir, "init", "-b", "main");
+    await git(repoDir, "config", "user.email", "test@perfbisect.local");
+    await git(repoDir, "config", "user.name", "PerfBisect Test");
+    await writeFile(
+      path.join(repoDir, "perfbisect.yml"),
+      "run: node bench.js\nsamples: 12\nwarmup: 1\nthreshold_pct: 5\nalpha: 0.01\nfail_on_regression: true\n",
+      "utf8",
+    );
+    await git(repoDir, "add", ".");
+    await git(repoDir, "commit", "-m", "base");
+    const c1 = await git(repoDir, "rev-parse", "HEAD");
+    await writeFile(path.join(repoDir, "step.txt"), "slower", "utf8");
+    await git(repoDir, "add", ".");
+    await git(repoDir, "commit", "-m", "head");
+    const c2 = await git(repoDir, "rev-parse", "HEAD");
+
+    const realGit = new GitService();
+
+    // 1. Retry then success (fails twice with DNS error, succeeds on 3rd attempt)
+    let fetchCallsRetry = 0;
+    const retryGit = {
+      cloneOrFetch: async () => {
+        await Promise.resolve();
+        fetchCallsRetry++;
+        if (fetchCallsRetry <= 2) {
+          throw new Error(
+            "git command failed: fatal: unable to access 'https://github.com/acme/demo-repo.git/': Could not resolve host: github.com",
+          );
+        }
+      },
+      mergeBase: async (_dir: string, base: string) => {
+        await Promise.resolve();
+        return base;
+      },
+      readFileAtCommit: realGit.readFileAtCommit.bind(realGit),
+      getCommitMetadata: realGit.getCommitMetadata.bind(realGit),
+      resolveRef: realGit.resolveRef.bind(realGit),
+      linearizeFirstParent: realGit.linearizeFirstParent.bind(realGit),
+      createWorktree: realGit.createWorktree.bind(realGit),
+      withWorktree: realGit.withWorktree.bind(realGit),
+    } as unknown as GitService;
+
+    const retryQueue = new InMemoryJobQueue();
+    const retryGh = new FakeGitHubClient();
+    const { job: retryJob } = await retryQueue.enqueue({
+      repoFullName: "acme/demo-repo",
+      installationId: "55",
+      prNumber: 8,
+      baseSha: c1,
+      headSha: c2,
+      maxAttempts: 3,
+      payload: {
+        repoPath: repoDir,
+        repoFullName: "acme/demo-repo",
+        repoUrl: "https://github.com/acme/demo-repo.git",
+        owner: "acme",
+        repoName: "demo-repo",
+        installationId: "55",
+        pullNumber: 8,
+        baseSha: c1,
+        headSha: c2,
+        targetBranchSha: c1,
+        resolveMergeBase: true,
+        runnerType: "fake",
+      },
+    });
+
+    const retryWorker = new JobWorker({
+      queue: retryQueue,
+      gitService: retryGit,
+      runnerFactory: () => new FakeRunner({ multipliersByCommit: { [c1]: 1.0, [c2]: 1.25 } }),
+      workerId: "worker-retry",
+      githubClient: retryGh,
+      retryBaseBackoffMs: 100,
+      retryMaxBackoffMs: 5000,
+      retryJitterRatio: 0.25,
+    });
+
+    expect(await retryWorker.runOnce()).toBe(true);
+    expect(retryJob.status).toBe("failed");
+    expect(retryJob.attempts).toBe(1);
+    expect(retryJob.available_at.getTime()).toBeGreaterThan(Date.now() - 10);
+    // Must not post a premature failure/neutral check run while retries remain
+    expect(retryGh.checkRuns.size).toBe(0);
+
+    expect(await retryWorker.runOnce()).toBe(true);
+    expect(retryJob.status).toBe("failed");
+    expect(retryJob.attempts).toBe(2);
+    expect(retryGh.checkRuns.size).toBe(0);
+
+    expect(await retryWorker.runOnce()).toBe(true);
+    expect(retryJob.status).toBe("completed");
+    expect(retryJob.attempts).toBe(3);
+    expect(fetchCallsRetry).toBe(3);
+    expect(retryGh.checkRuns.size).toBe(1);
+    const completedCheck = Array.from(retryGh.checkRuns.values())[0];
+    expect(completedCheck?.history.at(-1)?.status).toBe("completed");
+    expect(completedCheck?.history.at(-1)?.conclusion).toBe("failure");
+
+    // 2. Retries exhausted posts neutral check explaining repo fetch failed & how to retrigger (never no_regression/success)
+    const exhaustedGit = {
+      cloneOrFetch: async () => {
+        await Promise.resolve();
+        throw Object.assign(new Error("read ETIMEDOUT"), { code: "ETIMEDOUT" });
+      },
+    } as unknown as GitService;
+
+    const exhaustedQueue = new InMemoryJobQueue();
+    const exhaustedGh = new FakeGitHubClient();
+    const { job: exhaustedJob } = await exhaustedQueue.enqueue({
+      repoFullName: "acme/demo-repo",
+      installationId: "55",
+      prNumber: 9,
+      baseSha: c1,
+      headSha: c2,
+      maxAttempts: 2,
+      payload: {
+        repoPath: repoDir,
+        repoFullName: "acme/demo-repo",
+        repoUrl: "https://github.com/acme/demo-repo.git",
+        owner: "acme",
+        repoName: "demo-repo",
+        installationId: "55",
+        pullNumber: 9,
+        baseSha: c1,
+        headSha: c2,
+        runnerType: "fake",
+      },
+    });
+
+    const exhaustedWorker = new JobWorker({
+      queue: exhaustedQueue,
+      gitService: exhaustedGit,
+      runnerFactory: () => new FakeRunner(),
+      workerId: "worker-exhausted",
+      githubClient: exhaustedGh,
+      retryBaseBackoffMs: 1,
+      retryMaxBackoffMs: 10,
+    });
+
+    await exhaustedWorker.runOnce();
+    expect(exhaustedJob.status).toBe("failed");
+    expect(exhaustedGh.checkRuns.size).toBe(0);
+
+    await exhaustedWorker.runOnce();
+    expect(exhaustedJob.status).toBe("dead");
+    expect(exhaustedJob.attempts).toBe(2);
+    expect(exhaustedGh.checkRuns.size).toBe(1);
+    const exhaustedCheck = Array.from(exhaustedGh.checkRuns.values())[0];
+    const exhaustedLast = exhaustedCheck?.history.at(-1);
+    expect(exhaustedLast?.status).toBe("completed");
+    expect(exhaustedLast?.conclusion).toBe("neutral");
+    expect(exhaustedLast?.conclusion).not.toBe("success");
+    expect(exhaustedLast?.output?.title).toContain("Repository fetch failed");
+    expect(exhaustedLast?.output?.summary).toContain("close and reopen");
+
+    // 3. Permanent error does not retry (immediately moves to dead on attempt 1)
+    let permanentCalls = 0;
+    const permanentGit = {
+      cloneOrFetch: async () => {
+        await Promise.resolve();
+        permanentCalls++;
+        throw new Error("fatal: unknown revision '0000000000000'");
+      },
+    } as unknown as GitService;
+
+    const permQueue = new InMemoryJobQueue();
+    const permGh = new FakeGitHubClient();
+    const { job: permJob } = await permQueue.enqueue({
+      repoFullName: "acme/demo-repo",
+      installationId: "55",
+      prNumber: 10,
+      baseSha: c1,
+      headSha: c2,
+      maxAttempts: 3,
+      payload: {
+        repoPath: repoDir,
+        repoFullName: "acme/demo-repo",
+        repoUrl: "https://github.com/acme/demo-repo.git",
+        owner: "acme",
+        repoName: "demo-repo",
+        installationId: "55",
+        pullNumber: 10,
+        baseSha: c1,
+        headSha: c2,
+        runnerType: "fake",
+      },
+    });
+
+    const permWorker = new JobWorker({
+      queue: permQueue,
+      gitService: permanentGit,
+      runnerFactory: () => new FakeRunner(),
+      workerId: "worker-perm",
+      githubClient: permGh,
+    });
+
+    await permWorker.runOnce();
+    expect(permJob.status).toBe("dead");
+    expect(permJob.attempts).toBe(1);
+    expect(permanentCalls).toBe(1);
+    expect(permGh.checkRuns.size).toBe(1);
+    expect(Array.from(permGh.checkRuns.values())[0]?.history.at(-1)?.conclusion).toBe("neutral");
+  });
+
+  it("defers delivery recording until enqueue succeeds, never runs git in webhook, and allows redelivery after a failed attempt", async () => {
+    const queue = new InMemoryJobQueue();
+    const originalEnqueue = queue.enqueue.bind(queue);
+    let failOnce = true;
+    queue.enqueue = async (input) => {
+      if (failOnce) {
+        failOnce = false;
+        throw Object.assign(new Error("connect ECONNRESET"), { code: "ECONNRESET" });
+      }
+      return await originalEnqueue(input);
+    };
+
+    const cloneOrFetchSpy = vi.fn(async () => {
+      await Promise.resolve();
+    });
+    const mergeBaseSpy = vi.fn(async () => {
+      await Promise.resolve();
+      return "unused";
+    });
+    const spyGit = {
+      cloneOrFetch: cloneOrFetchSpy,
+      mergeBase: mergeBaseSpy,
+    } as unknown as GitService;
+
+    const githubClient = new FakeGitHubClient();
+    const app = buildWebhookServer({
+      webhookSecret: secret,
+      deliveryStore: new InMemoryDeliveryStore(),
+      queue,
+      githubClient,
+      gitService: spyGit,
+      mirrorRoot: os.tmpdir(),
+    });
+
+    const body = makePrWebhookBody({ action: "opened", prNumber: 55 });
+    const headers = {
+      "content-type": "application/json",
+      "x-hub-signature-256": signBody(body, secret),
+      "x-github-delivery": "deliv-transient-fail-1",
+      "x-github-event": "pull_request",
+    };
+
+    // Attempt 1 fails while enqueueing -> returns 503 and does NOT record delivery ID
+    const res1 = await app.inject({ method: "POST", url: "/webhook", headers, payload: body });
+    expect(res1.statusCode).toBe(503);
+    expect(queue.jobs).toHaveLength(0);
+
+    // Attempt 2 with the SAME X-GitHub-Delivery succeeds -> 202 Accepted, no git/network in webhook
+    const res2 = await app.inject({ method: "POST", url: "/webhook", headers, payload: body });
+    expect(res2.statusCode).toBe(202);
+    expect(res2.json()).toMatchObject({ status: "enqueued", jobId: "1" });
+    expect(queue.jobs).toHaveLength(1);
+    expect(queue.jobs[0]?.payload.resolveMergeBase).toBe(true);
+    expect(cloneOrFetchSpy).not.toHaveBeenCalled();
+    expect(mergeBaseSpy).not.toHaveBeenCalled();
+    expect(githubClient.checkRuns.size).toBe(0);
+
+    // Attempt 3 with the SAME delivery ID is now ignored as a duplicate
+    const res3 = await app.inject({ method: "POST", url: "/webhook", headers, payload: body });
+    expect(res3.statusCode).toBe(200);
+    expect(res3.json()).toEqual({ status: "ignored", reason: "duplicate_delivery" });
+    expect(queue.jobs).toHaveLength(1);
 
     await app.close();
   });

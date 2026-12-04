@@ -11,6 +11,7 @@ import {
   buildBisectCheckOutput,
   buildComparisonCheckOutput,
   buildFailureCheckOutput,
+  buildFetchFailureNeutralCheckOutput,
   resolveCheckConclusion,
 } from "../github/checks.js";
 import {
@@ -23,6 +24,7 @@ import type { GitHubClient } from "../github/types.js";
 import { runBisectPipeline } from "../pipeline/bisect-pipeline.js";
 import { runComparePipeline } from "../pipeline/compare-pipeline.js";
 import type { Runner } from "../runner/types.js";
+import { classifyFailure } from "./failure-classification.js";
 import type { JobQueue } from "./pg-queue.js";
 import { DEFAULT_LEASE_DURATION_MS } from "./queue-state.js";
 
@@ -44,6 +46,9 @@ export interface JobWorkerOptions {
   bisectMaxExtraRounds?: number;
   bisectMaxProbes?: number;
   bisectMaxDurationMs?: number;
+  retryBaseBackoffMs?: number;
+  retryMaxBackoffMs?: number;
+  retryJitterRatio?: number;
   logger?: Logger;
 }
 
@@ -75,6 +80,9 @@ export class JobWorker {
   private readonly bisectMaxExtraRounds: number | undefined;
   private readonly bisectMaxProbes: number | undefined;
   private readonly bisectMaxDurationMs: number | undefined;
+  private readonly retryBaseBackoffMs: number | undefined;
+  private readonly retryMaxBackoffMs: number | undefined;
+  private readonly retryJitterRatio: number;
   private readonly logger: Logger | undefined;
 
   private running = false;
@@ -102,6 +110,9 @@ export class JobWorker {
     this.bisectMaxExtraRounds = options.bisectMaxExtraRounds;
     this.bisectMaxProbes = options.bisectMaxProbes;
     this.bisectMaxDurationMs = options.bisectMaxDurationMs;
+    this.retryBaseBackoffMs = options.retryBaseBackoffMs;
+    this.retryMaxBackoffMs = options.retryMaxBackoffMs;
+    this.retryJitterRatio = options.retryJitterRatio ?? 0.25;
     this.logger = options.logger;
   }
 
@@ -247,6 +258,7 @@ export class JobWorker {
 
     let checkRunId: number | undefined =
       job.check_run_id !== null ? Number(job.check_run_id) : job.payload.checkRunId;
+    let failureStage: "github" | "git_fetch" | "pipeline" = "pipeline";
     const jobMeta = {
       workerId: this.workerId,
       jobId: job.id,
@@ -261,7 +273,28 @@ export class JobWorker {
     this.logger?.info(jobMeta, `worker started job ${job.id}`);
 
     try {
+      // Fetch repo OUTSIDE the container using short-lived installation token when repoUrl is set.
+      let effectiveBaseSha = job.base_sha;
+      if (gh !== undefined && job.payload.repoUrl !== undefined) {
+        failureStage = "git_fetch";
+        const token = await gh.client.getInstallationToken(gh.installationId);
+        await this.gitService.cloneOrFetch({
+          repoUrl: job.payload.repoUrl,
+          mirrorDir: job.payload.repoPath,
+          token,
+          ...(ghPrNumber !== undefined ? { pullNumber: ghPrNumber } : {}),
+        });
+        if (job.payload.resolveMergeBase) {
+          effectiveBaseSha = await this.gitService.mergeBase(
+            job.payload.repoPath,
+            job.payload.targetBranchSha ?? job.base_sha,
+            job.head_sha,
+          );
+        }
+      }
+
       if (gh !== undefined && job.job_type === "compare") {
+        failureStage = "github";
         if (checkRunId !== undefined) {
           await gh.client.updateCheckRun({
             owner: gh.owner,
@@ -291,17 +324,7 @@ export class JobWorker {
         }
       }
 
-      // Fetch repo OUTSIDE the container using short-lived installation token when repoUrl is set.
-      if (gh !== undefined && job.payload.repoUrl !== undefined) {
-        const token = await gh.client.getInstallationToken(gh.installationId);
-        await this.gitService.cloneOrFetch({
-          repoUrl: job.payload.repoUrl,
-          mirrorDir: job.payload.repoPath,
-          token,
-          ...(ghPrNumber !== undefined ? { pullNumber: ghPrNumber } : {}),
-        });
-      }
-
+      failureStage = "pipeline";
       const runnerType = job.payload.runnerType ?? "docker";
       const runner = this.runnerFactory(runnerType);
 
@@ -309,7 +332,7 @@ export class JobWorker {
         const bisectResult = await runBisectPipeline({
           repoPath: job.payload.repoPath,
           repoFullName: job.payload.repoFullName,
-          goodSha: job.base_sha,
+          goodSha: effectiveBaseSha,
           badSha: job.head_sha,
           gitService: this.gitService,
           runner,
@@ -441,7 +464,7 @@ export class JobWorker {
       const result = await runComparePipeline({
         repoPath: job.payload.repoPath,
         repoFullName: job.payload.repoFullName,
-        baseSha: job.base_sha,
+        baseSha: effectiveBaseSha,
         headSha: job.head_sha,
         gitService: this.gitService,
         runner,
@@ -561,9 +584,55 @@ export class JobWorker {
         `worker finished job ${job.id} verdict ${result.report.overallVerdict}`,
       );
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+      const classified = classifyFailure(error);
+      const msg = classified.message;
+      const willRetry = classified.transient && job.attempts < job.max_attempts;
+
+      const updatedJob = await this.queue.fail(job.id, this.workerId, msg, {
+        permanent: !classified.transient,
+        jitterRatio: this.retryJitterRatio,
+        ...(this.retryBaseBackoffMs !== undefined
+          ? { baseBackoffMs: this.retryBaseBackoffMs }
+          : {}),
+        ...(this.retryMaxBackoffMs !== undefined ? { maxBackoffMs: this.retryMaxBackoffMs } : {}),
+      });
+
+      const retriesExhausted =
+        classified.transient && (updatedJob?.status === "dead" || job.attempts >= job.max_attempts);
+
+      if (willRetry && updatedJob?.status !== "dead") {
+        this.logger?.warn(
+          {
+            ...jobMeta,
+            stage: failureStage,
+            category: classified.category,
+            nextAvailableAt: updatedJob?.available_at,
+            err: msg,
+          },
+          `worker transient failure on job ${job.id}; scheduled retry`,
+        );
+        return;
+      }
+
+      const isFetchFailure =
+        failureStage === "git_fetch" ||
+        failureStage === "github" ||
+        classified.category === "git_network" ||
+        classified.category === "github_api";
 
       if (gh !== undefined && job.job_type === "compare") {
+        const neutralOutput = isFetchFailure
+          ? buildFetchFailureNeutralCheckOutput({
+              baseSha: job.base_sha,
+              headSha: job.head_sha,
+              errorMessage: msg,
+              retriesExhausted,
+            })
+          : buildFailureCheckOutput({
+              baseSha: job.base_sha,
+              headSha: job.head_sha,
+              errorMessage: msg,
+            });
         try {
           if (checkRunId !== undefined) {
             await gh.client.updateCheckRun({
@@ -573,11 +642,7 @@ export class JobWorker {
               checkRunId,
               status: "completed",
               conclusion: "neutral",
-              output: buildFailureCheckOutput({
-                baseSha: job.base_sha,
-                headSha: job.head_sha,
-                errorMessage: msg,
-              }),
+              output: neutralOutput,
             });
             this.logger?.info(
               {
@@ -589,8 +654,30 @@ export class JobWorker {
               },
               "check run created/updated",
             );
+          } else {
+            const created = await gh.client.createCheckRun({
+              owner: gh.owner,
+              repo: gh.repo,
+              installationId: gh.installationId,
+              name: PERFBISECT_CHECK_NAME,
+              headSha: job.head_sha,
+              status: "completed",
+              conclusion: "neutral",
+              output: neutralOutput,
+            });
+            checkRunId = created.id;
+            this.logger?.info(
+              {
+                ...jobMeta,
+                checkRunId,
+                operation: "created",
+                status: "completed",
+                conclusion: "neutral",
+              },
+              "check run created/updated",
+            );
           }
-          if (ghPrNumber !== undefined) {
+          if (ghPrNumber !== undefined && !isFetchFailure) {
             const upserted = await upsertPullRequestComment(gh.client, {
               owner: gh.owner,
               repo: gh.repo,
@@ -623,7 +710,6 @@ export class JobWorker {
       }
 
       this.logger?.error({ ...jobMeta, err: msg }, `worker finished job ${job.id} verdict failed`);
-      await this.queue.fail(job.id, this.workerId, msg);
     } finally {
       clearInterval(hbTimer);
     }

@@ -345,15 +345,16 @@ export function EvaluationPage({ adminToken }: { adminToken: string }) {
         <h2 id="limitations-heading">Limitations</h2>
         <ul>
           <li>
-            Single-machine hardware results do not generalize directly to shared cloud CI VMs.
+            All trials were collected on a single host; shared cloud CI VMs and other hardware
+            configurations were not measured here.
           </li>
           <li>
             Container runtime scheduling and host background load contribute to measured baseline
             CV.
           </li>
           <li>
-            Benchmarks evaluate deterministic CPU array sorting; I/O or multi-threaded workloads may
-            differ.
+            Benchmarks evaluate deterministic CPU array sorting (examples/demo-bench); I/O-bound,
+            GC-heavy, and multi-threaded workloads were not measured here.
           </li>
         </ul>
       </section>

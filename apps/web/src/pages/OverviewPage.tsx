@@ -88,7 +88,12 @@ export function OverviewPage({ adminToken }: { adminToken: string }) {
               <h2 style={{ fontSize: "1.1rem", marginBottom: "0.4rem" }}>
                 <Link to={`/repos/${repo.owner}/${repo.name}`}>{repo.fullName}</Link>
               </h2>
-              <VerdictBadge verdict={repo.latestVerdict} />
+              <div
+                style={{ display: "flex", gap: "0.4rem", alignItems: "center", flexWrap: "wrap" }}
+              >
+                {repo.hasDemoData === true && <span className="demo-badge">Demo data</span>}
+                <VerdictBadge verdict={repo.latestVerdict} />
+              </div>
             </div>
             <p className="muted">
               Pull requests: <strong>{repo.prCount}</strong> · Default branch{" "}
@@ -164,6 +169,12 @@ export function OverviewPage({ adminToken }: { adminToken: string }) {
                       </td>
                       <td>
                         <VerdictBadge verdict={pr.latestVerdict} />
+                        {pr.hasDemoData === true && (
+                          <>
+                            {" "}
+                            <span className="demo-badge">Demo data</span>
+                          </>
+                        )}
                       </td>
                       <td>
                         <BisectStatusBadge status={pr.bisectStatus} />{" "}

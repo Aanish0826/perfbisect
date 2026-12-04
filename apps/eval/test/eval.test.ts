@@ -369,6 +369,14 @@ describe("Report generator snapshot & strict traceability guard", () => {
     expect(md).toContain("Fixture Test CPU");
     expect(md).toContain("Small sample notice");
     expect(md).toContain("Limitations & Measurement Caveats");
+    expect(md).toContain(
+      "shared cloud CI VMs and other hardware configurations were not measured here",
+    );
+    expect(md).not.toContain("higher variance");
+    expect(md).toContain(
+      "shared cloud CI VMs and other hardware configurations were not measured here",
+    );
+    expect(md).not.toContain("higher variance");
     expect(fprSvg).toContain("<svg");
     expect(recallSvg).toContain("<svg");
     expect(bisectSvg).toContain("<svg");

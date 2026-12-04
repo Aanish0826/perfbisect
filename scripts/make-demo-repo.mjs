@@ -141,23 +141,30 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  const targetDir = process.argv[2];
-  const { repoDir, c1, c2, c3, prMultiCulpritSha, prMultiHeadSha } = createDemoRepo(targetDir);
+  const args = process.argv.slice(2);
+  const jsonFlag = args.includes("--json");
+  const targetDir = args.find((a) => a !== "--json");
+  const created = createDemoRepo(targetDir);
+  const { repoDir, c1, c2, c3, prMultiCulpritSha, prMultiHeadSha } = created;
 
-  console.log(`Created PerfBisect demo repo at: ${repoDir}`);
-  console.log("");
-  console.log(`C1 (baseline):          ${c1}`);
-  console.log(`C2 (harmless refactor): ${c2}`);
-  console.log(`C3 (~30% slowdown):     ${c3}`);
-  console.log(`pr-multi culprit (5/8): ${prMultiCulpritSha}`);
-  console.log(`pr-multi head (8/8):    ${prMultiHeadSha}`);
-  console.log("");
-  console.log("Run with DockerRunner (requires Docker):");
-  console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c2} --runner docker`);
-  console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c3} --runner docker`);
-  console.log(`  npm run cli -- bisect "${repoDir}" ${c1} ${prMultiHeadSha} --runner docker`);
-  console.log("");
-  console.log("Run without Docker (FakeRunner):");
-  console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c2} --runner fake`);
-  console.log(`  npm run cli -- bisect "${repoDir}" ${c1} ${prMultiHeadSha} --runner fake`);
+  if (jsonFlag) {
+    console.log(JSON.stringify(created));
+  } else {
+    console.log(`Created PerfBisect demo repo at: ${repoDir}`);
+    console.log("");
+    console.log(`C1 (baseline):          ${c1}`);
+    console.log(`C2 (harmless refactor): ${c2}`);
+    console.log(`C3 (~30% slowdown):     ${c3}`);
+    console.log(`pr-multi culprit (5/8): ${prMultiCulpritSha}`);
+    console.log(`pr-multi head (8/8):    ${prMultiHeadSha}`);
+    console.log("");
+    console.log("Run with DockerRunner (requires Docker):");
+    console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c2} --runner docker`);
+    console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c3} --runner docker`);
+    console.log(`  npm run cli -- bisect "${repoDir}" ${c1} ${prMultiHeadSha} --runner docker`);
+    console.log("");
+    console.log("Run without Docker (FakeRunner):");
+    console.log(`  npm run cli -- compare "${repoDir}" ${c1} ${c2} --runner fake`);
+    console.log(`  npm run cli -- bisect "${repoDir}" ${c1} ${prMultiHeadSha} --runner fake`);
+  }
 }

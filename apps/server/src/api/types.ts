@@ -10,6 +10,7 @@ export interface ApiRepositoryOverview {
   prCount: number;
   latestVerdict: Verdict | null;
   latestPrNumber: number | null;
+  hasDemoData?: boolean;
   updatedAt: string;
 }
 
@@ -28,6 +29,7 @@ export interface ApiPullRequestSummary {
   bisectStatus: "culprit_found" | "inconclusive" | "no_regression" | null;
   culpritShortSha: string | null;
   jobStatus: string | null;
+  hasDemoData?: boolean;
   updatedAt: string;
 }
 
@@ -152,6 +154,7 @@ export interface ApiPullRequestDetail {
   fingerprint: ApiEnvironmentFingerprint | null;
   bisect: ApiBisectRun | null;
   jobs: ApiJobSummary[];
+  hasDemoData?: boolean;
 }
 
 export interface ApiHistoryPoint {
@@ -180,6 +183,7 @@ export interface ApiHistoryResponse {
   };
   benchmark: string | null;
   availableBenchmarks: string[];
+  hasDemoData?: boolean;
   points: ApiHistoryPoint[];
 }
 

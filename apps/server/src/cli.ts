@@ -281,9 +281,10 @@ export interface RunCliDependencies {
 
 /**
  * Executes the CLI command and returns a process exit code:
- * - `0` on `no_change` or `improvement`
- * - `1` on `regression`
+ * - `0` on `no_change`, `improvement`, or bisect `no_regression`
+ * - `1` on `regression` or bisect `culprit_found`
  * - `2` on usage or runtime failure
+ * - `3` on bisect `inconclusive`
  */
 export async function runCli(
   argv: readonly string[],
@@ -371,7 +372,7 @@ export async function runCli(
 
     if (bisectResult.status === "culprit_found") return 1;
     if (bisectResult.status === "no_regression") return 0;
-    return 2;
+    return 3;
   } catch (error) {
     stderr(error instanceof Error ? error.message : String(error));
     return 2;

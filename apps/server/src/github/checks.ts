@@ -82,6 +82,28 @@ export function buildFailureCheckOutput(params: {
   };
 }
 
+export function buildFetchFailureNeutralCheckOutput(params: {
+  baseSha: string;
+  headSha: string;
+  errorMessage: string;
+  retriesExhausted: boolean;
+}): CheckRunOutput {
+  return {
+    title: "Repository fetch failed (no verdict)",
+    summary: [
+      `PerfBisect could not fetch the repository for \`${params.baseSha.slice(0, 7)}\` -> \`${params.headSha.slice(0, 7)}\`${params.retriesExhausted ? " after exhausting automatic retries" : ""}.`,
+      "",
+      'No benchmark verdict was recorded (reported as `neutral`, never a passing "no regression" check).',
+      "",
+      "To retrigger the run, **close and reopen the pull request** or **push a new commit**.",
+      "",
+      "```",
+      params.errorMessage.slice(0, 2000),
+      "```",
+    ].join("\n"),
+  };
+}
+
 export function buildForkApprovalCheckOutput(headSha: string): CheckRunOutput {
   return {
     title: "Waiting for maintainer approval (perfbisect:run)",

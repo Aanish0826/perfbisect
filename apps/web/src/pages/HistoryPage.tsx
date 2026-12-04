@@ -71,6 +71,13 @@ export function HistoryPage({ adminToken }: { adminToken: string }) {
         <h1>Benchmark History — {history.repository.fullName}</h1>
       </div>
 
+      {history.hasDemoData === true && (
+        <div className="notice-banner" role="note">
+          <strong>Demo data:</strong> Commit medians include synthetic{" "}
+          <span className="mono">FakeRunner</span> runs, not isolated Docker container benchmarks.
+        </div>
+      )}
+
       {history.availableBenchmarks.length > 0 && (
         <div
           className="card"

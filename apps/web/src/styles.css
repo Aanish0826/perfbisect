@@ -283,6 +283,19 @@ select:focus-visible {
   color: var(--warn-fg);
 }
 
+.demo-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-fg);
+  white-space: nowrap;
+}
+
 .table-scroll {
   overflow-x: auto;
   border: 1px solid var(--border);

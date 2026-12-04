@@ -57,6 +57,8 @@ export interface GitHubClient {
 }
 
 export interface DeliveryStore {
+  /** Optional read-only check used before enqueueing so failed deliveries can be retried on redelivery. */
+  hasDelivery?(deliveryId: string): Promise<boolean>;
   /** Returns true if this deliveryId has not been seen before (and records it), false if duplicate. */
   tryRecordDelivery(deliveryId: string, eventName: string): Promise<boolean>;
 }

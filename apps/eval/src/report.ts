@@ -334,11 +334,11 @@ export function buildEvaluationReportMarkdown(summary: EvalReportSummary): strin
   lines.push(
     "## 5. Limitations & Measurement Caveats",
     "",
-    `- **Single-machine hardware**: All runs were collected on a single host (${formatFingerprint(meta.fingerprint)}); multi-tenant cloud CI VMs typically exhibit higher variance.`,
+    `- **Single-machine hardware**: All runs were collected on a single host (${formatFingerprint(meta.fingerprint)}); shared cloud CI VMs and other hardware configurations were not measured here.`,
     meta.mode === "docker"
       ? "- **Container & scheduler noise**: Docker Desktop / container runtime scheduling and host background load affect per-round CPU timing."
       : `- **Simulated sampling caveats**: This report used ${meta.config.simulatedNoiseSource}; real container startup/teardown and OS scheduler jitter are approximated rather than executed.`,
-    "- **Benchmark workload scope**: Measurements come from the deterministic CPU-bound `sort_seeded_array` workload (`examples/demo-bench`); I/O-bound, GC-heavy, or multi-threaded workloads can behave differently.",
+    "- **Benchmark workload scope**: Measurements come from the deterministic CPU-bound `sort_seeded_array` workload (`examples/demo-bench`); I/O-bound, GC-heavy, and multi-threaded workloads were not measured here.",
     summary.minimumDetectableEffectPct !== null
       ? `- **Observed minimum detectable effect**: Under these settings (samples=${meta.config.samples}, threshold=${meta.config.thresholdPct}%, alpha=${meta.config.alpha}), >= 90% recall was first observed at +${fmtNum(summary.minimumDetectableEffectPct, 2)}% measured slowdown.`
       : `- **Minimum detectable effect**: >= 90% recall was not reached in the measured trials under samples=${meta.config.samples}, threshold=${meta.config.thresholdPct}%, alpha=${meta.config.alpha}.`,

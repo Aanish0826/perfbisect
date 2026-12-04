@@ -1,4 +1,9 @@
 export {
+  classifyFailure,
+  type FailureCategory,
+  type FailureClassification,
+} from "./failure-classification.js";
+export {
   PgJobQueue,
   type ClaimOptions,
   type EnqueueJobInput,

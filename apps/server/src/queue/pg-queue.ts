@@ -36,6 +36,9 @@ export interface ClaimOptions {
 export interface FailOptions {
   baseBackoffMs?: number;
   maxBackoffMs?: number;
+  jitterRatio?: number;
+  randomSample?: number;
+  permanent?: boolean;
 }
 
 export interface IdempotencyLookupInput {
@@ -247,6 +250,9 @@ export class PgJobQueue implements JobQueue {
         maxAttempts: current.max_attempts,
         baseBackoffMs,
         maxBackoffMs,
+        jitterRatio: options.jitterRatio ?? 0.25,
+        randomSample: options.randomSample ?? Math.random(),
+        ...(options.permanent !== undefined ? { permanent: options.permanent } : {}),
       });
 
       const updated = await client.query<JobRow>(

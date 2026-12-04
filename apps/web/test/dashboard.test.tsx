@@ -344,6 +344,12 @@ describe("Dashboard UI components", () => {
     expect(screen.getByText(/fixture-sim-eval/)).toBeInTheDocument();
     expect(screen.getByText(/10\.10% \(measured\)/)).toBeInTheDocument();
     expect(screen.getByText("abcdef123456")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /shared cloud CI VMs and other hardware configurations were not measured here/i,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/do not generalize/i)).not.toBeInTheDocument();
   });
 
   it("renders searched directory and missing-file diagnostics when no published evaluation run is loadable", async () => {
@@ -448,6 +454,85 @@ describe("Dashboard UI components", () => {
     expect(provenanceCard).not.toBeNull();
     const axeResults = await axe.run(container);
     expect(axeResults.violations).toEqual([]);
+  });
+
+  it("displays visible Demo data markers when repositories or PRs come from fake runner seeding", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      if (url.endsWith("/api/overview")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              authenticated: false,
+              publicDemoOnly: true,
+              repositories: [
+                {
+                  owner: "demo",
+                  name: "perfbisect-demo",
+                  fullName: "demo/perfbisect-demo",
+                  defaultBranch: "main",
+                  isPublicDemo: true,
+                  prCount: 1,
+                  latestVerdict: "regression",
+                  latestPrNumber: 2,
+                  hasDemoData: true,
+                  updatedAt: "2026-12-04T00:00:00.000Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/api/repos/demo/perfbisect-demo/pulls")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              repository: {
+                owner: "demo",
+                name: "perfbisect-demo",
+                fullName: "demo/perfbisect-demo",
+              },
+              pulls: [
+                {
+                  prNumber: 2,
+                  baseBranch: "main",
+                  headBranch: "pr-multi",
+                  baseSha: "1111111111111111111111111111111111111111",
+                  headSha: "2222222222222222222222222222222222222222",
+                  shortBaseSha: "1111111",
+                  shortHeadSha: "2222222",
+                  isFork: false,
+                  state: "open",
+                  latestVerdict: "regression",
+                  benchmarkCount: 1,
+                  bisectStatus: "culprit_found",
+                  culpritShortSha: "2222222",
+                  jobStatus: "completed",
+                  hasDemoData: true,
+                  updatedAt: "2026-12-04T00:00:00.000Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ error: "Not found" }), { status: 404 }));
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <DashboardRoutes
+          adminToken=""
+          onSaveToken={() => undefined}
+          onClearToken={() => undefined}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("demo/perfbisect-demo")).toBeInTheDocument();
+    expect(screen.getAllByText("Demo data").length).toBeGreaterThanOrEqual(2);
   });
 
   it("passes axe-core accessibility checks on key dashboard shell and chart components", async () => {

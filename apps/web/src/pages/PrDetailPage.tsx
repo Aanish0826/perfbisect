@@ -86,6 +86,13 @@ export function PrDetailPage({ adminToken }: { adminToken: string }) {
         </p>
       </div>
 
+      {(detail.hasDemoData === true || fingerprint?.runnerType === "fake") && (
+        <div className="notice-banner" role="note">
+          <strong>Demo data:</strong> These results were recorded with the synthetic{" "}
+          <span className="mono">FakeRunner</span>, not isolated Docker container benchmarks.
+        </div>
+      )}
+
       <section aria-labelledby="comparisons-heading" className="section-stack">
         <h2 id="comparisons-heading" style={{ margin: 0 }}>
           Statistical Comparison

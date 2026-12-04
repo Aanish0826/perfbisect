@@ -1,6 +1,20 @@
 {
   "name": "@perfbisect/web",
   "version": "0.1.0",
+  "description": "React 18 + Vite dashboard for PerfBisect comparisons, commit history, auto-bisect traces, and published evaluations",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aanish0826/perfbisect.git",
+    "directory": "apps/web"
+  },
+  "keywords": [
+    "perfbisect",
+    "dashboard",
+    "react",
+    "vite",
+    "svg-charts"
+  ],
   "private": true,
   "type": "module",
   "scripts": {

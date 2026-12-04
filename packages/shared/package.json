@@ -1,6 +1,19 @@
 {
   "name": "@perfbisect/shared",
   "version": "0.1.0",
+  "description": "Shared config parser, environment validation, and fingerprint schemas for PerfBisect",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Aanish0826/perfbisect.git",
+    "directory": "packages/shared"
+  },
+  "keywords": [
+    "perfbisect",
+    "config",
+    "validation",
+    "zod"
+  ],
   "private": true,
   "type": "module",
   "main": "./dist/index.js",

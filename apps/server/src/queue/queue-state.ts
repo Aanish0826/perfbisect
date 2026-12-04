@@ -100,6 +100,7 @@ export function computeBackoffMs(attempts: number, options: BackoffOptions = {})
 export interface FailureDecisionInput extends BackoffOptions {
   attempts: number;
   maxAttempts: number;
+  permanent?: boolean;
   now?: Date;
 }
 
@@ -122,7 +123,7 @@ export function decideFailureOutcome(input: FailureDecisionInput): FailureDecisi
   }
   const now = input.now ?? new Date();
 
-  if (input.attempts >= input.maxAttempts) {
+  if (input.permanent === true || input.attempts >= input.maxAttempts) {
     return {
       nextStatus: "dead",
       backoffMs: 0,

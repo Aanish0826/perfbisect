@@ -108,6 +108,14 @@ export class PgApiReadStore implements ApiReadStore {
         .orderBy("updated_at", "desc")
         .execute();
 
+      const fakeRun = await this.db
+        .selectFrom("benchmark_runs")
+        .select("id")
+        .where("repository_id", "=", repo.id)
+        .where("runner_type", "=", "fake")
+        .limit(1)
+        .executeTakeFirst();
+
       const latestComp = await this.db
         .selectFrom("comparisons")
         .select(["head_run_id", "pull_request_id"])
@@ -146,6 +154,7 @@ export class PgApiReadStore implements ApiReadStore {
         prCount: prs.length,
         latestVerdict,
         latestPrNumber,
+        hasDemoData: fakeRun !== undefined,
         updatedAt: toIso(repo.updated_at) ?? new Date(0).toISOString(),
       });
     }
@@ -217,14 +226,23 @@ export class PgApiReadStore implements ApiReadStore {
 
       let latestVerdict: Verdict | null = null;
       let benchmarkCount = 0;
+      let hasDemoData = false;
       if (latestHead !== undefined) {
-        const rows = await this.db
-          .selectFrom("comparisons")
-          .select(["verdict"])
-          .where("head_run_id", "=", latestHead.head_run_id)
-          .execute();
+        const [rows, runRow] = await Promise.all([
+          this.db
+            .selectFrom("comparisons")
+            .select(["verdict"])
+            .where("head_run_id", "=", latestHead.head_run_id)
+            .execute(),
+          this.db
+            .selectFrom("benchmark_runs")
+            .select(["runner_type"])
+            .where("id", "=", latestHead.head_run_id)
+            .executeTakeFirst(),
+        ]);
         latestVerdict = combineVerdicts(rows.map((r) => r.verdict));
         benchmarkCount = rows.length;
+        hasDemoData = runRow?.runner_type === "fake";
       }
 
       const latestBisect = await this.db
@@ -270,6 +288,7 @@ export class PgApiReadStore implements ApiReadStore {
             ? latestBisect.culprit_sha.slice(0, 7)
             : null,
         jobStatus: latestJob?.status ?? null,
+        hasDemoData,
         updatedAt: toIso(pr.updated_at) ?? new Date(0).toISOString(),
       });
     }
@@ -593,6 +612,7 @@ export class PgApiReadStore implements ApiReadStore {
       fingerprint,
       bisect,
       jobs,
+      hasDemoData: fingerprint?.runnerType === "fake",
     };
   }
 
@@ -622,6 +642,7 @@ export class PgApiReadStore implements ApiReadStore {
         repository: { owner: repo.owner, name: repo.name, fullName: repo.full_name },
         benchmark: null,
         availableBenchmarks: [],
+        hasDemoData: false,
         points: [],
       };
     }
@@ -632,6 +653,7 @@ export class PgApiReadStore implements ApiReadStore {
       .innerJoin("benchmark_samples as bs", "bs.run_id", "br.id")
       .select([
         "br.id as run_id",
+        "br.runner_type",
         "br.created_at as run_created_at",
         "c.sha",
         "c.message",
@@ -694,6 +716,7 @@ export class PgApiReadStore implements ApiReadStore {
       repository: { owner: repo.owner, name: repo.name, fullName: repo.full_name },
       benchmark: selectedBenchmark,
       availableBenchmarks,
+      hasDemoData: runRows.some((r) => r.runner_type === "fake"),
       points,
     };
   }
