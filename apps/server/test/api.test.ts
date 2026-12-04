@@ -2,8 +2,15 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildApiServer } from "../src/api/routes.js";
-import { sanitizePublicErrorText, type ApiReadStore, type Visibility } from "../src/api/store.js";
+import {
+  buildApiServer,
+  findRepoRoot,
+  readLatestPublishedEvaluation,
+  resolvePublishedEvalDir,
+  sanitizePublicErrorText,
+  type ApiReadStore,
+  type Visibility,
+} from "../src/api/index.js";
 import type {
   ApiHistoryResponse,
   ApiPullRequestDetail,
@@ -543,5 +550,211 @@ describe("Read-only API routes, auth, security headers, CORS, rate limiting, and
     });
     expect(oversized.statusCode).toBe(413);
     await tinyApp.close();
+  });
+
+  it("reads a full temp published evaluation fixture, resolves EVAL_PUBLISHED_DIR independent of cwd, and reports missing files", async () => {
+    const repoRoot = findRepoRoot();
+    expect(path.basename(repoRoot)).toBe("perfbisect");
+
+    // 1. Path resolution is independent of process.cwd()
+    expect(resolvePublishedEvalDir(undefined, repoRoot)).toBe(
+      path.resolve(repoRoot, "eval-results", "published"),
+    );
+    expect(resolvePublishedEvalDir("custom-eval/published", repoRoot)).toBe(
+      path.resolve(repoRoot, "custom-eval", "published"),
+    );
+    const absOverride = path.join(os.tmpdir(), "abs-eval-published");
+    expect(resolvePublishedEvalDir(absOverride, repoRoot)).toBe(path.normalize(absOverride));
+
+    // 2. Full fixture published directory returns parsed run + searchedDir
+    const evalDir = await makeTempDir("pb-eval-fixture-");
+    const runDir = path.join(evalDir, "fixture-docker-v2");
+    await mkdir(runDir, { recursive: true });
+    await writeFile(
+      path.join(runDir, "metadata.json"),
+      JSON.stringify({
+        runId: "fixture-docker-v2",
+        mode: "docker",
+        seed: 4242,
+        createdAt: "2026-12-03T00:00:00.000Z",
+        updatedAt: "2026-12-04T00:00:00.000Z",
+        gitCommit: "abcdef123456",
+        nodeVersion: "v24.13.1",
+        dockerImage: "node:20-bookworm-slim",
+        dockerImageDigest: "sha256:fixture",
+        fingerprint: {
+          os: "linux",
+          arch: "x64",
+          cpuModel: "Fixture CPU",
+          cpuCores: 4,
+          runnerType: "docker",
+          image: "node:20-bookworm-slim",
+          containerLimits: { cpus: 1, memoryMb: 512, pidsLimit: 64 },
+        },
+        config: {
+          alpha: 0.01,
+          thresholdPct: 5,
+          samples: 20,
+          warmup: 3,
+          simulatedNoiseSource: "real Docker container execution",
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      path.join(runDir, "calibration.jsonl"),
+      `${JSON.stringify({
+        trialKey: "cal:10",
+        nominalEffectPct: 10,
+        measuredEffectPct: 10.4,
+        baseSamples: [10, 10.1, 9.9, 10, 10.2],
+        cvBasePct: 1.1,
+      })}\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(runDir, "noise.jsonl"),
+      `${JSON.stringify({
+        trialKey: "noise:0",
+        samples: [10.0, 10.1, 9.9, 10.0, 10.1],
+        cvPct: 0.89,
+      })}\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(runDir, "aa.jsonl"),
+      `${JSON.stringify({
+        trialKey: "aa:0",
+        rawPRejected: false,
+        decisionRejected: false,
+        baseSamples: [10.0, 10.1, 9.9, 10.2, 10.0],
+        headSamples: [10.1, 10.0, 9.9, 10.1, 10.0],
+        cvBasePct: 1.1,
+        cvHeadPct: 0.9,
+      })}\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(runDir, "power.jsonl"),
+      `${JSON.stringify({
+        trialKey: "power:10:0",
+        nominalEffectPct: 10,
+        measuredEffectPct: 10.4,
+        detected: true,
+        changePct: 10.5,
+        baseSamples: [10.0, 10.2, 9.9, 10.1, 10.0],
+        cvBasePct: 1.1,
+      })}\n`,
+      "utf8",
+    );
+    await writeFile(
+      path.join(runDir, "bisect.jsonl"),
+      `${JSON.stringify({
+        trialKey: "bisect:8:0",
+        length: 8,
+        ceilLog2N: 3,
+        outcome: "exact",
+        probesUsed: 4,
+      })}\n`,
+      "utf8",
+    );
+
+    const loaded = await readLatestPublishedEvaluation(evalDir);
+    expect(loaded.available).toBe(true);
+    expect(loaded.runId).toBe("fixture-docker-v2");
+    expect(loaded.searchedDir).toBe(evalDir);
+    expect(loaded.emptyReason).toBeNull();
+    expect(loaded.summary?.seed).toBe(4242);
+    expect(loaded.summary?.aa?.trials).toBe(1);
+    expect(loaded.summary?.power[0]?.measuredEffectPct).toBe(10.4);
+    expect(loaded.summary?.minimumDetectableEffectPct).toBe(10.4);
+    expect(loaded.summary?.bisect[0]?.exactCount).toBe(1);
+
+    // 3. Missing metadata.json produces explicit searchedDir + missing-file diagnostics
+    const missingMetaDir = await makeTempDir("pb-eval-missing-meta-");
+    const partialRunDir = path.join(missingMetaDir, "docker-eval-v1");
+    await mkdir(partialRunDir, { recursive: true });
+    await writeFile(
+      path.join(partialRunDir, "aa.jsonl"),
+      `${JSON.stringify({
+        trialKey: "aa:0",
+        rawPRejected: false,
+        decisionRejected: false,
+        baseSamples: [10, 10.1],
+        headSamples: [10, 10.2],
+        cvBasePct: 0.7,
+        cvHeadPct: 1.4,
+      })}\n`,
+      "utf8",
+    );
+
+    const app = buildApiServer({
+      store: makeFixtureStore(),
+      publicDemoRepos: ["public/demo"],
+      publishedEvalDir: missingMetaDir,
+    });
+    const missingRes = await app.inject({ method: "GET", url: "/api/evaluation" });
+    expect(missingRes.statusCode).toBe(200);
+    const missingJson = missingRes.json<{
+      available: boolean;
+      searchedDir?: string;
+      emptyReason?: string | null;
+      runDiagnostics?: Array<{ runId: string; missingFiles: string[]; invalidFiles: string[] }>;
+    }>();
+    expect(missingJson.available).toBe(false);
+    expect(missingJson.searchedDir).toBe(missingMetaDir);
+    expect(missingJson.emptyReason).toContain(missingMetaDir);
+    expect(missingJson.emptyReason).toContain("docker-eval-v1");
+    expect(missingJson.emptyReason).toContain("metadata.json");
+    expect(missingJson.runDiagnostics).toEqual([
+      { runId: "docker-eval-v1", missingFiles: ["metadata.json"], invalidFiles: [] },
+    ]);
+    await app.close();
+
+    // 4. Missing JSONL files when metadata.json exists reports which JSONL files were missing
+    const noJsonlDir = await makeTempDir("pb-eval-no-jsonl-");
+    const noJsonlRun = path.join(noJsonlDir, "empty-run");
+    await mkdir(noJsonlRun, { recursive: true });
+    await writeFile(
+      path.join(noJsonlRun, "metadata.json"),
+      JSON.stringify({
+        runId: "empty-run",
+        mode: "simulated",
+        seed: 7,
+        createdAt: "2026-12-04T00:00:00.000Z",
+        updatedAt: "2026-12-04T00:00:00.000Z",
+        gitCommit: "abcdef",
+        nodeVersion: "v24.0.0",
+        dockerImage: "node:20-bookworm-slim",
+        dockerImageDigest: "sha256:empty",
+        fingerprint: {
+          os: "linux",
+          arch: "x64",
+          cpuModel: "CPU",
+          cpuCores: 2,
+          runnerType: "fake",
+        },
+        config: {
+          alpha: 0.01,
+          thresholdPct: 5,
+          samples: 10,
+          warmup: 1,
+          simulatedNoiseSource: "fixture",
+        },
+      }),
+      "utf8",
+    );
+    const noJsonlRes = await readLatestPublishedEvaluation(noJsonlDir);
+    expect(noJsonlRes.available).toBe(false);
+    expect(noJsonlRes.searchedDir).toBe(noJsonlDir);
+    expect(noJsonlRes.emptyReason).toContain("aa.jsonl");
+    expect(noJsonlRes.runDiagnostics?.[0]?.missingFiles).toContain("aa.jsonl");
+
+    // 5. Nonexistent directory states searched path clearly
+    const missingRoot = path.join(missingMetaDir, "does-not-exist");
+    const missingRootRes = await readLatestPublishedEvaluation(missingRoot);
+    expect(missingRootRes.available).toBe(false);
+    expect(missingRootRes.searchedDir).toBe(missingRoot);
+    expect(missingRootRes.emptyReason).toContain(missingRoot);
   });
 });

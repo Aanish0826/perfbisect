@@ -346,6 +346,39 @@ describe("Dashboard UI components", () => {
     expect(screen.getByText("abcdef123456")).toBeInTheDocument();
   });
 
+  it("renders searched directory and missing-file diagnostics when no published evaluation run is loadable", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          available: false,
+          runId: null,
+          publishedRuns: [],
+          searchedDir: "/repo/eval-results/published",
+          emptyReason:
+            'Searched "/repo/eval-results/published". Found 1 candidate directory, none loadable: docker-eval-v1 (missing: metadata.json).',
+          runDiagnostics: [
+            { runId: "docker-eval-v1", missingFiles: ["metadata.json"], invalidFiles: [] },
+          ],
+          summary: null,
+        } satisfies ApiEvaluationResponse),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/evaluation"]}>
+        <Routes>
+          <Route path="/evaluation" element={<EvaluationPage adminToken="" />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText("No published evaluation run found")).toBeInTheDocument();
+    expect(screen.getByText("/repo/eval-results/published")).toBeInTheDocument();
+    expect(screen.getAllByText(/missing: metadata\.json/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("docker-eval-v1")).toBeInTheDocument();
+  });
+
   it("passes axe-core accessibility checks on key dashboard shell and chart components", async () => {
     const evalSummary = FIXTURE_EVAL.summary;
     if (evalSummary === null || evalSummary.aa === null) {

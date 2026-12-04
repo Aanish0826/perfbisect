@@ -1,4 +1,9 @@
-export { readLatestPublishedEvaluation } from "./evaluation-reader.js";
+export {
+  DEFAULT_PUBLISHED_EVAL_REL_DIR,
+  findRepoRoot,
+  readLatestPublishedEvaluation,
+  resolvePublishedEvalDir,
+} from "./evaluation-reader.js";
 export {
   DEFAULT_MAX_API_RESPONSE_BYTES,
   buildApiServer,
@@ -30,6 +35,7 @@ export type {
   ApiComparisonRow,
   ApiEnvironmentFingerprint,
   ApiEvaluationResponse,
+  ApiEvaluationRunDiagnostic,
   ApiHistoryPoint,
   ApiHistoryResponse,
   ApiJobSummary,

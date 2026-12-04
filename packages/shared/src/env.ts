@@ -41,6 +41,7 @@ const commonEnvSchema = z.object({
             .map((item) => item.trim())
             .filter((item) => item.length > 0),
     ),
+  EVAL_PUBLISHED_DIR: optionalNonEmptyString,
 
   PERFBISECT_UNSAFE_LOCAL: booleanFlagSchema,
   DOCKER_BIN: z.string().min(1).default("docker"),

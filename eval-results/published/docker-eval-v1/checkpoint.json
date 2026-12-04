@@ -1,0 +1,12 @@
+{
+  "runId": "docker-eval-v1",
+  "mode": "docker",
+  "updatedAt": "2026-12-03T07:43:53.577Z",
+  "completedCounts": {
+    "calibration": 5,
+    "noise": 5,
+    "aa": 30,
+    "power": 100,
+    "bisect": 0
+  }
+}

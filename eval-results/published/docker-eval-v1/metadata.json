@@ -1,0 +1,33 @@
+{
+  "runId": "docker-eval-v1",
+  "mode": "docker",
+  "seed": 20261203,
+  "createdAt": "2026-12-03T06:42:02.395Z",
+  "updatedAt": "2026-12-03T06:42:02.395Z",
+  "gitCommit": "aaca74d8237eaa64fce7bf5667f68c743db1e63d",
+  "nodeVersion": "v24.13.1",
+  "dockerImage": "node:20-bookworm-slim",
+  "dockerImageDigest": "node@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0",
+  "fingerprint": {
+    "os": "linux",
+    "arch": "x64",
+    "cpuModel": "13th Gen Intel(R) Core(TM) i5-1335U",
+    "cpuCores": 12,
+    "runnerType": "docker",
+    "image": "node:20-bookworm-slim",
+    "containerLimits": {
+      "memoryMb": 512,
+      "cpus": 1,
+      "pidsLimit": 64
+    }
+  },
+  "config": {
+    "alpha": 0.01,
+    "thresholdPct": 5,
+    "samples": 20,
+    "warmup": 3,
+    "maxBisectCommits": 64,
+    "bisectMaxExtraRounds": 15,
+    "simulatedNoiseSource": "real Docker container execution"
+  }
+}

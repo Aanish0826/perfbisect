@@ -199,10 +199,19 @@ export interface ApiHistoryResponse {
   points: ApiHistoryPoint[];
 }
 
+export interface ApiEvaluationRunDiagnostic {
+  runId: string;
+  missingFiles: string[];
+  invalidFiles: string[];
+}
+
 export interface ApiEvaluationResponse {
   available: boolean;
   runId: string | null;
   publishedRuns: string[];
+  searchedDir?: string;
+  emptyReason?: string | null;
+  runDiagnostics?: ApiEvaluationRunDiagnostic[];
   summary: {
     mode: "docker" | "simulated";
     seed: number;

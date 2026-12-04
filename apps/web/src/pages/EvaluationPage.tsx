@@ -38,11 +38,41 @@ export function EvaluationPage({ adminToken }: { adminToken: string }) {
     return <ErrorState message={error} />;
   }
   if (data === null || !data.available || data.summary === null) {
+    const diagnostics = data?.runDiagnostics ?? [];
+    const fallbackDesc =
+      "No valid published evaluation run (metadata.json + JSONL result files) was found.";
     return (
-      <EmptyState
-        title="No published evaluation run found"
-        description="No published JSONL evaluation results exist in eval-results/published yet. Run perfbisect-eval in Docker mode and copy the output directory to eval-results/published/<run-id>/."
-      />
+      <div className="section-stack">
+        <EmptyState
+          title="No published evaluation run found"
+          description={data?.emptyReason ?? fallbackDesc}
+        />
+        {(data?.searchedDir !== undefined || diagnostics.length > 0) && (
+          <section className="card" aria-labelledby="eval-empty-diagnostics">
+            <h2 id="eval-empty-diagnostics">Diagnostics</h2>
+            {data?.searchedDir !== undefined && (
+              <p className="muted">
+                Searched directory: <span className="mono">{data.searchedDir}</span>
+              </p>
+            )}
+            {diagnostics.length > 0 && (
+              <ul>
+                {diagnostics.map((item) => (
+                  <li key={item.runId}>
+                    <span className="mono">{item.runId}</span>
+                    {item.missingFiles.length > 0 && (
+                      <span> — missing: {item.missingFiles.join(", ")}</span>
+                    )}
+                    {item.invalidFiles.length > 0 && (
+                      <span> — invalid: {item.invalidFiles.join(", ")}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+      </div>
     );
   }
 

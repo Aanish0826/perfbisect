@@ -1,13 +1,15 @@
 import { realpathSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { loadBaseEnvConfig, loadGitHubAppEnvConfig } from "@perfbisect/shared";
 import pino from "pino";
 import {
   PgApiReadStore,
   buildApiServer,
+  findRepoRoot,
   registerApiRoutes,
   registerStaticDashboard,
+  resolvePublishedEvalDir,
 } from "./api/index.js";
 import { createDbConnection } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
@@ -22,8 +24,7 @@ import { FakeRunner } from "./runner/fake-runner.js";
 import { LocalRunner } from "./runner/local-runner.js";
 
 function resolveRepoSubdir(...segments: string[]): string {
-  const thisDir = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(thisDir, "..", "..", "..", ...segments);
+  return path.resolve(findRepoRoot(), ...segments);
 }
 
 /** Starts only the read-only `/api/*` server and static SPA dashboard against Postgres (no GitHub App secrets required). */
@@ -48,7 +49,7 @@ export async function startApiOnlyServer(): Promise<void> {
     ...(env.ADMIN_TOKEN !== undefined ? { adminToken: env.ADMIN_TOKEN } : {}),
     publicDemoRepos: env.PUBLIC_DEMO_REPOS,
     dashboardBaseUrl: env.DASHBOARD_BASE_URL,
-    publishedEvalDir: resolveRepoSubdir("eval-results", "published"),
+    publishedEvalDir: resolvePublishedEvalDir(env.EVAL_PUBLISHED_DIR),
     webDistDir: resolveRepoSubdir("apps", "web", "dist"),
     logger,
   });
@@ -145,7 +146,7 @@ export async function startServer(): Promise<void> {
     ...(env.ADMIN_TOKEN !== undefined ? { adminToken: env.ADMIN_TOKEN } : {}),
     publicDemoRepos: env.PUBLIC_DEMO_REPOS,
     dashboardBaseUrl: env.DASHBOARD_BASE_URL,
-    publishedEvalDir: resolveRepoSubdir("eval-results", "published"),
+    publishedEvalDir: resolvePublishedEvalDir(env.EVAL_PUBLISHED_DIR),
     logger,
   });
   registerStaticDashboard(app, {
